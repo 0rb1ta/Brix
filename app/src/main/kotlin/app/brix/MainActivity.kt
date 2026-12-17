@@ -31,6 +31,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.brix.core.SettingsDeepLink
+import app.brix.core.SettingsLoadNotice
 import app.brix.core.SettingsStore
 import app.brix.core.normalizeLanguageTag
 import app.brix.ui.R
@@ -67,6 +68,7 @@ class MainActivity : ComponentActivity() {
         internal var cachedLanguage: String? = null
 
         private const val KEY_LANDSCAPE = "brix.landscape"
+        private const val KEY_PENDING_DEEP_LINK = "brix.pendingDeepLink"
     }
 
     // Runs before onCreate/Compose — settings aren't loaded into a ViewModel
@@ -75,7 +77,7 @@ class MainActivity : ComponentActivity() {
     // point is the standard pattern for per-app locale override.
     override fun attachBaseContext(newBase: Context) {
         val language = cachedLanguage ?: runCatching {
-            SettingsStore.create(newBase).load().getOrNull()?.appearance?.language
+            SettingsStore.create(newBase).peek()?.appearance?.language
         }.getOrNull() ?: ""
         cachedLanguage = language
         super.attachBaseContext(newBase.withLocale(normalizeLanguageTag(language)))
@@ -98,7 +100,13 @@ class MainActivity : ComponentActivity() {
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
-        pendingDeepLink.value = intent?.dataString
+        // При пересоздании (смена языка, поворот) intent тот же — берём сохранённое
+        // состояние, иначе закрытый диалог импорта всплывает снова.
+        pendingDeepLink.value = if (savedInstanceState != null) {
+            savedInstanceState.getString(KEY_PENDING_DEEP_LINK)
+        } else {
+            intent?.dataString
+        }
         if (savedInstanceState?.getBoolean(KEY_LANDSCAPE) == true) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
@@ -112,6 +120,19 @@ class MainActivity : ComponentActivity() {
                 // (onboardingDone = false) мастер выскакивал бы у всех.
                 val real = settingsLoaded && !settingsViewModel.isPlaceholder(settings)
                 val needWizard = real && settings.onboardingDone == false
+                // Поверх мастера не показываем: два окна разом человек не читает.
+                LaunchedEffect(needWizard) {
+                    if (needWizard) settingsViewModel.dismissSettingsLoadNotice()
+                }
+                if (!needWizard) {
+                    val loadNotice = settingsViewModel.settingsLoadNotice.collectAsState().value
+                    val saveFailed by settingsViewModel.settingsSaveFailed.collectAsState()
+                    when {
+                        loadNotice != null ->
+                            SettingsLoadNoticeDialog(loadNotice, settingsViewModel::dismissSettingsLoadNotice)
+                        saveFailed -> SettingsSaveFailedDialog(settingsViewModel::dismissSettingsSaveFailure)
+                    }
+                }
                 val livePhase = introDone && real && !needWizard
 
                 // Ориентация следует за фазой: заставка и мастер портретные,
@@ -162,6 +183,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putBoolean(KEY_LANDSCAPE, landscape)
+        outState.putString(KEY_PENDING_DEEP_LINK, pendingDeepLink.value)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -250,6 +272,43 @@ private fun serverHostOf(url: String): String {
  *  [pendingLink] on both accept and dismiss so re-showing the same Activity
  *  (e.g. a config change recreating it) doesn't re-prompt for a link already
  *  handled. */
+@Composable
+private fun SettingsLoadNoticeDialog(notice: SettingsLoadNotice, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_load_problem_title)) },
+        text = {
+            Text(
+                stringResource(
+                    when (notice) {
+                        SettingsLoadNotice.RESTORED_FROM_BACKUP -> R.string.settings_load_restored
+                        SettingsLoadNotice.RESET_TO_DEFAULTS -> R.string.settings_load_reset
+                    },
+                ),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.btn_close))
+            }
+        },
+    )
+}
+
+@Composable
+private fun SettingsSaveFailedDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_save_failed_title)) },
+        text = { Text(stringResource(R.string.settings_save_failed_message)) },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.btn_close))
+            }
+        },
+    )
+}
+
 @Composable
 private fun DeepLinkImportDialog(
     pendingLink: androidx.compose.runtime.MutableState<String?>,

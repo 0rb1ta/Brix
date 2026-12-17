@@ -78,6 +78,10 @@ internal class OverlayHost(
     // у RootEncoder — настоящая цепочка фильтров (addFilter/removeFilter), так
     // что несколько ImageFilterRender живут одновременно.
     private val renderers = ConcurrentHashMap<String, NativeOverlayRenderer>()
+
+    /** Постоянные оверлеи — в отличие от временных донат-алертов. */
+    private val liveOverlayLock = Any()
+    private val liveOverlayIds = LinkedHashSet<String>()
     private val jobs = ConcurrentHashMap<String, Job>()
 
     private var mixer: OverlayAudioSource? = null
@@ -216,12 +220,12 @@ internal class OverlayHost(
         }
     }
 
-    // Живые оверлеи (например снимок браузерного виджета) делят ту же карту
-    // рендереров, что и донат-алерты — id разные, конфликта нет, — но целиком
-    // минуют анимационную задачу: прицепились один раз на полной непрозрачности
-    // и просто получают новые кадры до отцепления.
+    // Живые оверлеи (снимок браузерного виджета, картинка, текст) делят карту
+    // рендереров с донат-алертами, но живут всё время — их надо возвращать в
+    // пересозданную GL-цепочку. Донат-алерты возвращать нельзя: они временные.
     fun attachLive(overlayId: String, posX: Float, posY: Float, size: OverlaySize) {
         if (isReleased()) return
+        synchronized(liveOverlayLock) { liveOverlayIds.add(overlayId) }
         val renderer = renderers.getOrPut(overlayId) { NativeOverlayRenderer() }
         renderer.attach(stream.getGlInterface())
         renderer.setTransform(posX, posY, size)
@@ -230,14 +234,33 @@ internal class OverlayHost(
 
     fun updateLiveFrame(overlayId: String, bitmap: Bitmap) {
         if (isReleased()) return
-        renderers[overlayId]?.setFrame(bitmap)
+        val renderer = renderers[overlayId] ?: return
+        // Кадры продолжают идти и после сброса цепочки — восстанавливаемся здесь.
+        if (!renderer.isApplied) renderer.attach(stream.getGlInterface())
+        renderer.setFrame(bitmap)
     }
 
     fun detachLive(overlayId: String) {
         if (isReleased()) return
+        synchronized(liveOverlayLock) { liveOverlayIds.remove(overlayId) }
         val renderer = renderers.remove(overlayId) ?: return
         scope.launch {
             renderer.detach(stream.getGlInterface())
+        }
+    }
+
+    /** RootEncoder разрушил цепочку фильтров (уход в фон без эфира). */
+    fun onGlPipelineReset() {
+        if (isReleased()) return
+        renderers.values.forEach { it.onGlReset() }
+    }
+
+    /** Цепочка поднята заново — вернуть в неё постоянные оверлеи. */
+    fun onGlPipelineStarted() {
+        if (isReleased()) return
+        val ids = synchronized(liveOverlayLock) { liveOverlayIds.toList() }
+        ids.forEach { id ->
+            renderers[id]?.attach(stream.getGlInterface())
         }
     }
 
@@ -246,6 +269,7 @@ internal class OverlayHost(
     fun release() {
         jobs.values.forEach { it.cancel() }
         jobs.clear()
+        synchronized(liveOverlayLock) { liveOverlayIds.clear() }
         renderers.values.forEach { it.detach(stream.getGlInterface()) }
         renderers.clear()
         connectionStates.clear()

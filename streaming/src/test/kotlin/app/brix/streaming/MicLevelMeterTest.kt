@@ -57,6 +57,35 @@ class MicLevelMeterTest {
     }
 
     @Test
+    fun `значение квантуется по сегментам индикатора`() {
+        val m = meter()
+        m.submit(frame(8_000))
+        val expected = MicLevelMeter.segment(MicLevelMeter.scale(8_000)) / MicLevelMeter.SEGMENTS.toFloat()
+
+        assertEquals(expected, m.left.value, 0f)
+    }
+
+    @Test
+    fun `изменение внутри сегмента не публикуется`() {
+        val m = meter()
+        m.submit(frame(8_000))
+        val first = m.left.value
+
+        now = 100
+        m.submit(frame(8_100))
+
+        assertEquals(first, m.left.value, 0f)
+    }
+
+    @Test
+    fun `границы шкалы дают все сегменты`() {
+        assertEquals(0, MicLevelMeter.segment(0f))
+        assertEquals(0, MicLevelMeter.segment(-0.1f))
+        assertEquals(MicLevelMeter.SEGMENTS, MicLevelMeter.segment(1f))
+        assertEquals(MicLevelMeter.SEGMENTS, MicLevelMeter.segment(1.1f))
+    }
+
+    @Test
     fun `a short peak between publishes is not lost`() {
         val m = meter()
         m.submit(frame(1_000))
@@ -68,8 +97,8 @@ class MicLevelMeterTest {
         }
         now = 100
         m.submit(frame(1_000))
-        val peak = MicLevelMeter.scale(30_000)
-        assertEquals("на экран попадает максимум окна, а не последний кадр", peak, m.left.value, 0.01f)
+        val peak = MicLevelMeter.segment(MicLevelMeter.scale(30_000)) / MicLevelMeter.SEGMENTS.toFloat()
+        assertEquals("на экран попадает максимум окна, а не последний кадр", peak, m.left.value, 0f)
     }
 
     @Test

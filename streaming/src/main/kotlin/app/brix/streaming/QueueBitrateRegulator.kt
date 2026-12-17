@@ -65,8 +65,12 @@ internal class QueueBitrateRegulator(
     @Synchronized
     fun configure(target: Long, min: Long) {
         targetBitrate = target
-        minimumBitrate = min
-        currentBitrate = currentBitrate.coerceIn(min, target)
+        // См. комментарий в AdaptiveBitrate.configure: coerceIn(min, target) с
+        // минимумом выше целевого бросает исключение. Для RTMP это вход на экран
+        // эфира — регулятор конфигурируется всегда, даже при выключенном ABR
+        // (аудит 09.11, Т2).
+        minimumBitrate = min.coerceAtMost(target)
+        currentBitrate = currentBitrate.coerceIn(minimumBitrate, targetBitrate)
     }
 
     @Synchronized

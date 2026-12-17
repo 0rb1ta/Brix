@@ -48,7 +48,11 @@
     <string name="btn_next">Далее</string>
     <string name="btn_done">Готово</string>
     <string name="dialog_delete_server_title">Удалить сервер?</string>
+    <string name="dialog_switch_server_title">Сменить сервер во время эфира?</string>
+    <string name="dialog_switch_server_message">Эфир идёт на текущий сервер. Переключение остановит его — на новом сервере нужно будет нажать «Старт».</string>
+    <string name="dialog_switch_server_confirm">Остановить и переключить</string>
     <string name="dialog_delete_server_last_enabled">Это единственный включённый сервер. Без него трансляция не запустится.</string>
+    <string name="dialog_delete_server_stream">Эфир идёт на этом сервере. Удаление остановит поток — «Старт» нужно будет нажать заново.</string>
     <string name="dialog_delete_profile_title">Удалить профиль?</string>
     <string name="dialog_delete_profile_last">Это единственный профиль трансляции.</string>
     <string name="field_name">Название</string>
@@ -168,6 +172,11 @@
     <string name="deep_link_import_message">Найдено: %1$d профилей стрима, %2$d серверов. Уже сохранённые профили не будут затронуты — новые просто добавятся.</string>
     <string name="deep_link_import_invalid">Не удалось разобрать ссылку конфигурации</string>
     <string name="btn_import">Импортировать</string>
+    <string name="settings_load_problem_title">Настройки не прочитались</string>
+    <string name="settings_save_failed_title">Настройки не сохранились</string>
+    <string name="settings_save_failed_message">Файл настроек не удалось записать — чаще всего это значит, что на телефоне мало свободного места. Изменения сейчас работают, но после перезапуска приложения их не будет.</string>
+    <string name="settings_load_restored">Файл настроек повреждён, настройки восстановлены из резервной копии. Повреждённый файл сохранён рядом.</string>
+    <string name="settings_load_reset">Повреждены и файл настроек, и резервная копия. Приложение запущено с настройками по умолчанию; испорченный файл сохранён — его можно отдать для разбора.</string>
     <string name="settings_share_config">Поделиться конфигурацией</string>
     <string name="settings_config_title">Импорт и экспорт настроек</string>
     <string name="config_transfer_hint">Ссылка переносит профили стрима, серверы и быстрые кнопки на другое устройство или в Moblin. Импорт понимает ссылки brix://, moblin:// и larix:// (Larix, IRL Pro).</string>
@@ -198,6 +207,11 @@
     <string name="chat_kick_enabled">Показывать чат Kick</string>
     <string name="chat_kick_channel">Канал Kick</string>
     <string name="chat_kick_channel_hint">Имя канала как в адресе kick.com/&lt;канал&gt;.</string>
+    <string name="chat_signed_in_as">Вы вошли как %1$s</string>
+    <string name="chat_channel_from_account">Канал из аккаунта: %1$s</string>
+    <string name="chat_other_channel">Другой канал</string>
+    <string name="chat_use_account_channel">Взять канал из аккаунта</string>
+    <string name="chat_can_type_manually">Можно и без входа — впишите канал вручную.</string>
     <string name="chat_vk_enabled">Показывать чат VK Video Live</string>
     <string name="chat_vk_hint">Анонимного чтения нет — нужно завести приложение на dev.live.vkvideo.ru и указать его ключи ниже. В поток не идёт.</string>
     <string name="chat_vk_channel">Канал (адрес или имя)</string>
@@ -379,6 +393,7 @@
     <string name="twitch_open_browser">Открыть в браузере</string>
     <string name="twitch_starting">Запрашиваем код…</string>
     <string name="twitch_login_failed">Не удалось войти (%1$s)</string>
+    <string name="twitch_session_expired">Вход устарел — войдите заново.</string>
     <string name="twitch_login">Войти в Twitch</string>
     <string name="twitch_logout">Выйти</string>
     <string name="twitch_perm_viewers">Число зрителей в HUD (Twitch и Kick)</string>

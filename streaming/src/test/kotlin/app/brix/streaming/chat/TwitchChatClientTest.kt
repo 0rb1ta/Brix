@@ -210,4 +210,62 @@ class TwitchChatClientTest {
         assertTrue("новое соединение не тронуто опоздавшим колбэком", client.connected.value)
         assertEquals("лишнего реконнекта не случилось", 2, sockets.size)
     }
+
+    @Test
+    fun `после исчерпания лестницы реконнект начинается заново`() = runTest {
+        val scope = TestScope(testScheduler)
+        val (client, sockets) = newClient(scope)
+        client.start("chan")
+
+        repeat(6) {
+            sockets.last().listener.onClosed()
+            advanceUntilIdle()
+        }
+
+        assertEquals("пять ступеней прошли, лестница начата заново", 7, sockets.size)
+    }
+
+    @Test
+    fun `эмодзи грузятся по ROOMSTATE только при включённом переключателе и на новом канале`() = runTest {
+        val scope = TestScope(testScheduler)
+        val asked = mutableListOf<String>()
+        val emotes = ThirdPartyEmotes(
+            scope,
+            EmoteHttp { url ->
+                asked += url
+                ""
+            },
+        )
+        val sockets = mutableListOf<FakeChatSocket>()
+        val client = TwitchChatClient(
+            scope = scope,
+            socketFactory = { _, listener ->
+                FakeChatSocket(onConnect = {}).also {
+                    it.listener = listener
+                    sockets += it
+                }
+            },
+            thirdPartyEmotes = emotes,
+        )
+
+        client.start("chan1")
+        sockets.single().listener.onOpen()
+        sockets.single().listener.onLine("@emote-only=0;room-id=111 :tmi.twitch.tv ROOMSTATE #chan1")
+        advanceUntilIdle()
+        assertTrue("выключенный переключатель — сеть не трогаем", asked.isEmpty())
+
+        client.setThirdPartyEmotes(true)
+        advanceUntilIdle()
+        assertTrue(asked.any { it.contains("api.betterttv.net") && it.endsWith("/users/twitch/111") })
+        assertTrue(asked.any { it.contains("7tv.io") && it.endsWith("/users/twitch/111") })
+
+        asked.clear()
+        client.start("chan2")
+        sockets[1].listener.onOpen()
+        sockets[1].listener.onLine("@emote-only=0;room-id=222 :tmi.twitch.tv ROOMSTATE #chan2")
+        advanceUntilIdle()
+        assertTrue(asked.any { it.contains("api.betterttv.net") && it.endsWith("/users/twitch/222") })
+        assertTrue(asked.any { it.contains("7tv.io") && it.endsWith("/users/twitch/222") })
+        assertFalse("старый канал после смены не запрашивается", asked.any { it.endsWith("/users/twitch/111") })
+    }
 }

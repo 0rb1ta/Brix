@@ -50,29 +50,41 @@ data class SharedConfig(
 /**
  * Убирает из профиля всё, чем можно вещать от имени владельца.
  *
- * Ключ прячется в двух местах, и упустить любое — значит не сделать
- * ничего: `streamId` (у SRTLA туда уходит `?srtauth=<ключ>`) и сам
- * `baseUrl` — у RTMP ключ трансляции лежит прямо в пути
- * (`rtmp://host/live/<ключ>`).
+ * Ключ прячется в трёх местах, и упустить любое — значит не сделать ничего:
+ * `streamId` (у SRTLA туда уходит `?srtauth=<ключ>`), `baseUrl` (у RTMP ключ
+ * трансляции лежит прямо в пути, `rtmp://host/live/<ключ>`) и устаревшее поле
+ * [ServerProfile.url], которое живёт ради миграции и могло сохраниться с ключом.
  *
- * Из `baseUrl` срезаем строку запроса целиком и последний сегмент пути,
- * если сегментов больше одного. Это эвристика, и она намеренно грубая:
- * лучше отдать получателю адрес, который придётся дописать руками, чем
- * тихо разослать ключ. Ради этого же остаётся имя, тип и порт — переносится
- * настройка, а не доступ.
+ * Раньше из `baseUrl` срезалась строка запроса и последний сегмент пути. Это
+ * оказалось дырой (аудит 09.11, Н1): ключ единственным сегментом
+ * (`rtmp://host/<ключ>`), ключ не в последнем сегменте (WHIP
+ * `…/<id>/webRTC/publish`), `user:pass@` и фрагмент оставались в ссылке.
+ * Поэтому теперь действует список «что оставить»: схема, хост, порт. Путь
+ * получатель дописывает руками — переносится настройка, а не доступ.
+ *
+ * **Путь режется целиком, даже безобидный.** `rtmp://host/live` после переноса
+ * станет `rtmp://host`: отличить имя приложения от ключа по строке нельзя, а
+ * ошибка в эту сторону стоит доступа к каналу. Не «чинить» обратно эвристикой
+ * «срезать последний сегмент» — это и была дыра Н1 из аудита 09.11.
  */
+@Suppress("DEPRECATION")
 fun ServerProfile.withoutSecrets(): ServerProfile = copy(
     streamId = "",
-    baseUrl = baseUrl.substringBefore('?').let { noQuery ->
-        val schemeEnd = noQuery.indexOf("://")
-        val authorityStart = if (schemeEnd >= 0) schemeEnd + 3 else 0
-        val pathStart = noQuery.indexOf('/', authorityStart)
-        if (pathStart < 0) return@let noQuery
-        val path = noQuery.substring(pathStart).trim('/')
-        if (path.isEmpty() || !path.contains('/')) return@let noQuery
-        noQuery.substring(0, pathStart) + "/" + path.substringBeforeLast('/')
-    },
+    url = null,
+    baseUrl = baseUrl.originOnly(),
 )
+
+/** Схема, хост и порт из адреса; путь, запрос, фрагмент и userinfo вырезаются
+ *  целиком. Без схемы возвращается то, что осталось до первого разделителя. */
+private fun String.originOnly(): String {
+    if (isBlank()) return ""
+    val schemeEnd = indexOf("://")
+    val scheme = if (schemeEnd >= 0) substring(0, schemeEnd + 3) else ""
+    val authority = substring(scheme.length).takeWhile { it != '/' && it != '?' && it != '#' }
+    // userinfo (`user:pass@`) — тоже доступ: у части серверов там пароль.
+    val hostPort = authority.substringAfterLast('@')
+    return if (hostPort.isBlank()) "" else scheme + hostPort
+}
 
 object SettingsDeepLink {
     const val SCHEME = "brix"

@@ -36,11 +36,15 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import java.util.concurrent.ConcurrentHashMap
+
+private const val STOP_JOIN_TIMEOUT_MS = 10_000L
 
 class SrtlaStreamer(
     context: Context,
@@ -87,6 +91,8 @@ class SrtlaStreamer(
         profileFps = { profile?.video?.fps ?: VideoSettings().fps },
         isReleased = { isReleased },
         updateState = { transform -> _state.update(transform) },
+        onGlPipelineReset = { overlays.onGlPipelineReset() },
+        onGlPipelineStarted = { overlays.onGlPipelineStarted() },
     )
     private val moblink = MoblinkHost(
         appContext = appContext,
@@ -104,6 +110,8 @@ class SrtlaStreamer(
     private val session = StreamSession()
     private var fallbackJob: Job? = null
     private var currentUrl = ""
+    @Volatile
+    private var pipelineStopJob: Job? = null
 
     /** Решения о переподключении — в отдельном классе, покрытом тестами без
      *  телефона (SrtlaReconnectControllerTest). Здесь только мост к стримеру. */
@@ -122,6 +130,28 @@ class SrtlaStreamer(
                 return updateSession(SessionPhase.Connecting)
             }
 
+            override fun needsFullRestart(): Boolean =
+                !stream.isStreaming || pipelineStopJob?.isActive == true
+
+            override fun restartFullStream() {
+                val stopping = pipelineStopJob
+                scope.launch {
+                    if (stopping != null &&
+                        withTimeoutOrNull(STOP_JOIN_TIMEOUT_MS) { stopping.join() } == null
+                    ) {
+                        Log.w(tag, "reconnect: остановка конвейера не завершилась за $STOP_JOIN_TIMEOUT_MS мс")
+                        return@launch
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (session.phase == SessionPhase.Failed && !isReleased &&
+                            currentUrl.isNotEmpty() && !stream.isStreaming
+                        ) {
+                            start(currentUrl)
+                        }
+                    }
+                }
+            }
+
             override fun onAttempt(attempt: Int) {
                 _state.update { it.copy(reconnectAttempt = attempt) }
             }
@@ -137,7 +167,8 @@ class SrtlaStreamer(
                     ))
                 }
                 // Не в потоке колбэка транспорта: stopStream ждёт отправителя.
-                scope.launch {
+                pipelineStopJob = scope.launch {
+                    if (!session.matches(gen)) return@launch
                     if (stream.isStreaming) {
                         try { stream.stopStream() } catch (_: Exception) {}
                     }
@@ -417,16 +448,9 @@ class SrtlaStreamer(
     @Volatile
     private var appliedBitrateKbps: Int? = null
 
-    /** Кодек, запечённый в энкодер последним prepare(). Битрейт можно менять на
-     *  лету, кодек — нет, поэтому его смена требует пересборки. */
+    /** Параметры энкодера, запечённые последним prepare(). */
     @Volatile
-    private var appliedCodec: Codec? = null
-
-    /** Интервал ключевых кадров, запечённый последним prepare(). Как и кодек,
-     *  на лету не меняется, поэтому его правка тоже требует пересборки —
-     *  иначе настройка молча не применялась бы до перезапуска приложения. */
-    @Volatile
-    private var appliedKeyframeSec: Int? = null
+    private var appliedConfig: PreparedEncoderConfig? = null
 
     override fun prepare(): Boolean {
         // Кодек, в отличие от битрейта, на лету не меняется: он запекается в
@@ -434,26 +458,31 @@ class SrtlaStreamer(
         // кодека в настройках не применялась вовсе — поле 31.08: профиль
         // переключён на H.264, а в эфир продолжал идти HEVC
         // (ExynosC2HevcEncComponent в логах).
-        val wantCodec = profile?.video?.codec ?: VideoSettings().codec
-        val wantKeyframe = profile?.video?.keyframeIntervalSec ?: VideoSettings().keyframeIntervalSec
-        if (prepared && appliedCodec == wantCodec && appliedKeyframeSec == wantKeyframe) return true
+        val currentProfile = profile
+        val audio = audioSettings
+        val wantConfig = PreparedEncoderConfig.of(currentProfile, audio)
+        if (prepared && appliedConfig == wantConfig) return true
         var restorePreview = false
         if (prepared) {
             // Пересобирать энкодер можно только на остановленном эфире и только
             // освободив прежний: иначе prepareVideo падает с «Failed to prepare»
             // (поле 31.08 — смена кодека при живом превью роняла старт).
             if (stream.isStreaming) {
-                Log.w(tag, "prepare: смена кодека $appliedCodec -> $wantCodec отложена до остановки эфира")
+                Log.w(tag, "prepare: новые параметры энкодера отложены до остановки эфира")
                 return true
             }
-            Log.w(tag, "prepare: кодек $appliedCodec -> $wantCodec, пересобираю энкодер")
+            Log.w(tag, "prepare: параметры энкодера изменились, пересобираю")
             restorePreview = stream.isOnPreview
+            // Как в Streamer.prepare(): GL гаснет только без записи, превью
+            // вернётся ниже и потребует повторного attach (issue #3).
+            val glTorn = restorePreview && !stream.isRecording
             runCatching { if (stream.isOnPreview) stream.stopPreview() }
+            if (glTorn) overlays.onGlPipelineReset()
             prepared = false
         }
         return try {
-            val p = profile?.video ?: VideoSettings()
-            val a = audioSettings
+            val p = currentProfile?.video ?: VideoSettings()
+            val a = audio
             // RootEncoder defaults to CodecType.FIRST_COMPATIBLE_FOUND, i.e.
             // whatever encoder MediaCodecList happens to list first for the
             // mime type — not guaranteed to be the hardware one on every
@@ -507,8 +536,7 @@ class SrtlaStreamer(
             prepared = videoOk && audioOk
             if (prepared) {
                 appliedBitrateKbps = p.bitrateKbps
-                appliedCodec = p.codec
-                appliedKeyframeSec = p.keyframeIntervalSec
+                appliedConfig = wantConfig
             }
             if (restorePreview) {
                 // Превью гасили ради пересборки — вернуть, иначе экран замрёт
@@ -589,7 +617,11 @@ class SrtlaStreamer(
                 // After a Failed session the UI may have run releaseAll()
                 // (screen left, service stop): camera/encoder are gone. Start
                 // must self-heal instead of crashing inside RootEncoder.
-                if (!prepared && !prepare()) {
+                // prepare() сам делает ранний выход, если ни один запечённый
+                // параметр не изменился. Безусловный вызов нужен после
+                // отложенной на эфире смены профиля: старт из сервиса в обход
+                // UI иначе ушёл бы со старым энкодером.
+                if (!prepare()) {
                     rejectStart("Failed to prepare camera/encoder")
                     return
                 }
@@ -666,14 +698,20 @@ class SrtlaStreamer(
         reconnects.onStopped()
         fallbackJob?.cancel()
         fallbackJob = null
+        // Как в Streamer.stop(): сначала запись, потом эфир. При обратном порядке
+        // stopStream() с живой записью GL не гасит, а сброс ниже уже выставлен —
+        // фильтр мог бы уехать в цепочку дважды (ревизия правки, 07.12).
+        recorder.stop()
         if (stream.isStreaming) {
             try {
                 stream.stopStream()
             } catch (_: Exception) {
             }
         }
+        // Без превью stopStream()/stopRecord() гасят и GL-цепочку — оверлеи надо
+        // перецепить.
+        if (!stream.isOnPreview) overlays.onGlPipelineReset()
         stopStats()
-        recorder.stop()
         stopMoblink()
         networkManager.stop()
         connections.clear()
@@ -887,8 +925,7 @@ class SrtlaStreamer(
         if (isReleased) return
         isReleased = true
         prepared = false
-        appliedCodec = null
-        appliedKeyframeSec = null
+        appliedConfig = null
         session.reset()
         activeGen = 0
         reconnects.onStopped()
@@ -925,6 +962,7 @@ class SrtlaStreamer(
             if (appliedBitrateKbps != target) {
                 stream.setVideoBitrateOnFly(target * 1000)
                 appliedBitrateKbps = target
+                appliedConfig = appliedConfig?.copy(videoBitrateKbps = target)
             }
         }
         reconnects.onSuccess()

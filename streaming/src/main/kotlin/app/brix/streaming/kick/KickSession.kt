@@ -71,7 +71,15 @@ class KickSession(
             val scopes = cfg.wantedScopes()
             val url = KickOAuth.authorizeUrl(cfg.clientId, KickIntegration.REDIRECT_URI, scopes, pkce, state)
             _login.value = KickLoginState.WaitingForBrowser(url.toString())
-            val cb = runCatching { receive(successHtml) }.getOrNull()
+            val cb = try {
+                receive(successHtml)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                // cancelLogin() отменяет задачу — это не таймаут, состояние
+                // уже сброшено в Idle и перетирать его ошибкой нельзя.
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             when {
                 cb == null -> _login.value = KickLoginState.Error("timeout")
                 cb.error != null -> _login.value = KickLoginState.Error(cb.error)

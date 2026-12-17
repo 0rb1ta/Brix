@@ -137,15 +137,70 @@ class SettingsDeepLinkTest {
     }
 
     @Test
-    fun `без ключей остаётся адрес, по которому настройку можно дописать`() {
+    fun `без ключей остаются схема, хост и порт`() {
         val decoded = SettingsDeepLink.decode(SettingsDeepLink.encode(secretSettings()))!!
         val rtmp = decoded.serverProfiles.first { it.id == "rtmp" }
-        assertEquals("rtmp://example.com:1935/live", rtmp.baseUrl)
+        assertEquals("rtmp://example.com:1935", rtmp.baseUrl)
         val srtla = decoded.serverProfiles.first { it.id == "srtla" }
         assertEquals("srtla://example.com:5000", srtla.baseUrl)
         assertEquals("", srtla.streamId)
         assertEquals("bbox", srtla.name)
         assertEquals(ServerType.SRTLA, srtla.type)
+    }
+
+    /** Аудит 09.11, Н1: прежняя вычистка оставляла ключ, если он был единственным
+     *  сегментом пути, не последним сегментом (WHIP), в userinfo или во фрагменте. */
+    @Test
+    fun `ключ не остаётся ни в каком месте адреса`() {
+        val leaks = listOf(
+            "rtmp://example.com/SECRETKEY",
+            "https://example.com/abc/webRTC/publish?token=SECRETKEY",
+            "rtmp://user:SECRETKEY@example.com/live",
+            "srtla://example.com:5000#SECRETKEY",
+            "rtmps://example.com/live/SECRETKEY#frag",
+        )
+        val settings = AppSettings(
+            serverProfiles = leaks.mapIndexed { index, url ->
+                ServerProfile(id = "$index", name = "s$index", type = ServerType.RTMP, baseUrl = url)
+            },
+        )
+
+        val decoded = SettingsDeepLink.decode(SettingsDeepLink.encode(settings))!!
+
+        decoded.serverProfiles.forEach { profile ->
+            assertFalse("ключ уехал в ${profile.baseUrl}", profile.baseUrl.contains("SECRETKEY"))
+            assertFalse("userinfo уехал в ${profile.baseUrl}", profile.baseUrl.contains("user:"))
+            assertFalse("фрагмент уехал в ${profile.baseUrl}", profile.baseUrl.contains("#"))
+            assertFalse("запрос уехал в ${profile.baseUrl}", profile.baseUrl.contains("?"))
+        }
+        assertEquals("https://example.com", decoded.serverProfiles[1].baseUrl)
+        assertEquals("rtmps://example.com", decoded.serverProfiles[4].baseUrl)
+    }
+
+    @Test
+    fun `устаревшее поле url не переносится`() {
+        @Suppress("DEPRECATION")
+        val settings = AppSettings(
+            serverProfiles = listOf(
+                ServerProfile(
+                    id = "a",
+                    name = "a",
+                    type = ServerType.RTMP,
+                    url = "rtmp://example.com/live/SECRETKEY",
+                    baseUrl = "rtmp://example.com",
+                ),
+            ),
+        )
+
+        val link = SettingsDeepLink.encode(settings)
+        val decoded = SettingsDeepLink.decode(link)!!
+
+        assertFalse(
+            "ключ из устаревшего url уехал в ссылку",
+            java.net.URLDecoder.decode(link, "UTF-8").contains("SECRETKEY"),
+        )
+        @Suppress("DEPRECATION")
+        assertNull(decoded.serverProfiles.first().url)
     }
 
     @Test

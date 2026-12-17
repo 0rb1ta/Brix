@@ -45,7 +45,11 @@
     <string name="btn_next">Next</string>
     <string name="btn_done">Done</string>
     <string name="dialog_delete_server_title">Delete server?</string>
+    <string name="dialog_switch_server_title">Switch server while streaming?</string>
+    <string name="dialog_switch_server_message">The stream is running on the current server. Switching will stop it — you will need to press Start again on the new server.</string>
+    <string name="dialog_switch_server_confirm">Stop and switch</string>
     <string name="dialog_delete_server_last_enabled">This is the only enabled server. Streaming will not start without it.</string>
+    <string name="dialog_delete_server_stream">The stream is running on this server. Deleting it will stop the stream — you will need to press Start again.</string>
     <string name="dialog_delete_profile_title">Delete profile?</string>
     <string name="dialog_delete_profile_last">This is the only streaming profile.</string>
     <string name="field_name">Name</string>
@@ -166,6 +170,11 @@
     <string name="deep_link_import_message">Found: %1$d stream profiles, %2$d servers. Existing profiles are untouched — new ones are just added.</string>
     <string name="deep_link_import_invalid">Could not parse the configuration link</string>
     <string name="btn_import">Import</string>
+    <string name="settings_load_problem_title">Settings could not be read</string>
+    <string name="settings_save_failed_title">Settings were not saved</string>
+    <string name="settings_save_failed_message">The settings file could not be written — most likely the phone is low on free space. Your changes work for now, but they will be gone after the app restarts.</string>
+    <string name="settings_load_restored">The settings file was damaged, so your settings were restored from the backup copy. The damaged file was kept next to it.</string>
+    <string name="settings_load_reset">Both the settings file and its backup copy were damaged. The app started with default settings; the damaged file was kept so it can be sent for investigation.</string>
     <string name="settings_share_config">Share configuration</string>
     <string name="settings_config_title">Import and export settings</string>
     <string name="config_transfer_hint">The link carries stream profiles, servers and quick buttons to another device or into Moblin. Import understands brix://, moblin:// and larix:// (Larix, IRL Pro) links.</string>
@@ -196,6 +205,11 @@
     <string name="chat_kick_enabled">Show Kick chat</string>
     <string name="chat_kick_channel">Kick channel</string>
     <string name="chat_kick_channel_hint">Channel name as in kick.com/&lt;channel&gt;.</string>
+    <string name="chat_signed_in_as">Signed in as %1$s</string>
+    <string name="chat_channel_from_account">Channel from your account: %1$s</string>
+    <string name="chat_other_channel">Use another channel</string>
+    <string name="chat_use_account_channel">Use my account channel</string>
+    <string name="chat_can_type_manually">You can skip sign-in and type the channel manually.</string>
     <string name="chat_vk_enabled">Show VK Video Live chat</string>
     <string name="chat_vk_hint">No anonymous read here — register an app at dev.live.vkvideo.ru and enter its keys below. Never enters the stream.</string>
     <string name="chat_vk_channel">Channel (URL or name)</string>
@@ -379,6 +393,7 @@
     <string name="twitch_open_browser">Open in browser</string>
     <string name="twitch_starting">Requesting a code…</string>
     <string name="twitch_login_failed">Sign-in failed (%1$s)</string>
+    <string name="twitch_session_expired">The sign-in has expired — sign in again.</string>
     <string name="twitch_login">Sign in to Twitch</string>
     <string name="twitch_logout">Sign out</string>
     <string name="twitch_perm_viewers">Viewer count in HUD (Twitch and Kick)</string>

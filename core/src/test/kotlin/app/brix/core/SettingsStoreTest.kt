@@ -1,6 +1,7 @@
 package app.brix.core
 
 import org.junit.After
+import org.junit.Assume.assumeTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
@@ -144,5 +145,165 @@ class SettingsStoreTest {
 
         assertEquals("srtla://old:5000", server?.baseUrl)
         assertNull("после миграции старое поле должно опустеть", server?.url)
+    }
+
+    // --- Н5 (аудит 09.11): нечитаемый файл не теряется молча ---
+
+    private fun brokenCopies(): List<File> =
+        dir.listFiles()?.filter { it.name.startsWith("settings.json.broken-") }.orEmpty()
+
+    @Test
+    fun `нечитаемый файл откладывается в сторону, а не затирается`() {
+        val store = store()
+        store.save(settingsNamed("живой"))
+        store.save(settingsNamed("новее"))
+        file.writeText("{ это не json")
+
+        val loaded = store.load()
+
+        assertEquals("живой", loaded.getOrNull()?.serverProfiles?.first()?.name)
+        assertEquals(SettingsLoadNotice.RESTORED_FROM_BACKUP, store.lastLoadNotice)
+        val copy = brokenCopies().single()
+        assertEquals("копия обязана сохранить исходное содержимое", "{ это не json", copy.readText())
+        // Восстановленное сразу материализуется обратно: иначе предупреждение
+        // показывалось бы на каждом холодном старте, пока человек что-нибудь не
+        // поменяет.
+        assertTrue("основной файл должен снова читаться", file.exists())
+        assertFalse("порча не должна вернуться в основной файл", file.readText().contains("это не json"))
+        assertEquals("живой", store().load().getOrNull()?.serverProfiles?.first()?.name)
+    }
+
+    @Test
+    fun `раннее чтение языка не съедает уведомление о восстановлении`() {
+        store().save(AppSettings(appearance = AppearanceSettings(language = "ru")))
+        store().save(AppSettings(appearance = AppearanceSettings(language = "en")))
+        file.writeText("{ это не json")
+
+        val early = store()
+        assertEquals("ru", early.peek()?.appearance?.language)
+        assertNull("peek не должен выставлять уведомление", early.lastLoadNotice)
+        assertTrue("peek не должен переносить битый файл", brokenCopies().isEmpty())
+        assertEquals("peek не должен подменять основной файл", "{ это не json", file.readText())
+
+        assertTrue(early.load().isSuccess)
+        assertEquals(SettingsLoadNotice.RESTORED_FROM_BACKUP, early.lastLoadNotice)
+    }
+
+    @Test
+    fun `peek на отсутствующем файле ничего не создаёт`() {
+        val store = store()
+        assertNull(store.peek())
+        assertNull(store.lastLoadNotice)
+        assertFalse(file.exists())
+        assertFalse(File(dir, "settings.json.bak").exists())
+        assertTrue(brokenCopies().isEmpty())
+    }
+
+    @Test
+    fun `peek при двух битых файлах не трогает их`() {
+        file.writeText("{ мусор")
+        File(dir, "settings.json.bak").writeText("тоже мусор")
+        val store = store()
+
+        assertNull(store.peek())
+        assertNull(store.lastLoadNotice)
+        assertTrue("peek не должен переносить битый файл", brokenCopies().isEmpty())
+        assertEquals("{ мусор", file.readText())
+        assertEquals("тоже мусор", File(dir, "settings.json.bak").readText())
+    }
+
+    @Test
+    fun `после восстановления из копии сохранение не портит резервную копию`() {
+        val store = store()
+        store.save(settingsNamed("живой"))
+        store.save(settingsNamed("новее"))
+        file.writeText("{ это не json")
+        store.load()
+
+        // Человек поменял настройку — идёт обычное сохранение. Если бы битый
+        // файл остался на месте, save() скопировал бы его поверх .bak.
+        store.save(settingsNamed("после ремонта"))
+
+        val bak = File(dir, "settings.json.bak").readText()
+        assertFalse("резервная копия не должна стать мусором", bak.contains("это не json"))
+    }
+
+    @Test
+    fun `когда испорчены оба файла, копия всё равно сохраняется и есть уведомление`() {
+        file.writeText("{ мусор")
+        File(dir, "settings.json.bak").writeText("тоже мусор")
+        val store = store()
+
+        val loaded = store.load()
+
+        assertTrue(loaded.isFailure)
+        assertEquals(SettingsLoadNotice.RESET_TO_DEFAULTS, store.lastLoadNotice)
+        assertEquals("{ мусор", brokenCopies().single().readText())
+    }
+
+    @Test
+    fun `обычная загрузка не оставляет уведомления`() {
+        val store = store()
+        store.save(settingsNamed("живой"))
+
+        assertTrue(store.load().isSuccess)
+        assertNull(store.lastLoadNotice)
+        assertTrue(brokenCopies().isEmpty())
+    }
+
+    @Test
+    fun `незнакомое значение enum не убивает все настройки`() {
+        // Настройки от более новой версии приложения: откат версии не должен
+        // выглядеть как «всё пропало» (аудит 09.11, Н5).
+        store().save(AppSettings(streamProfiles = listOf(StreamProfile(id = "p1", name = "живой"))))
+        val text = file.readText()
+        assertTrue("фикстура должна содержать значение enum, иначе тест пустой", text.contains("\"BELABOX\""))
+        file.writeText(text.replace("\"BELABOX\"", "\"FUTURE_ALGORITHM\""))
+
+        val loaded = store().load()
+
+        assertTrue("файл с незнакомым значением должен читаться", loaded.isSuccess)
+        assertEquals(
+            "незнакомое значение заменяется умолчанием поля",
+            AbrAlgorithm.BELABOX,
+            loaded.getOrNull()?.streamProfiles?.first()?.adaptiveBitrate?.algorithm,
+        )
+    }
+
+    @Test
+    fun `незнакомый или отсутствующий тип сервера не роняет файл`() {
+        file.writeText(
+            """
+            {
+              "serverProfiles": [
+                { "id": "s1", "name": "будущий", "type": "FUTURE_TRANSPORT", "baseUrl": "srtla://h:5000" },
+                { "id": "s2", "name": "без типа", "baseUrl": "rtmp://h/app" }
+              ]
+            }
+            """.trimIndent(),
+        )
+
+        val loaded = store().load()
+
+        assertTrue("файл с незнакомым типом должен читаться", loaded.isSuccess)
+        val servers = loaded.getOrNull()?.serverProfiles.orEmpty()
+        assertEquals(listOf("будущий", "без типа"), servers.map { it.name })
+        assertEquals(ServerType.SRTLA, servers[0].type)
+        assertEquals(ServerType.SRTLA, servers[1].type)
+    }
+
+    @Test
+    fun `неудачная запись возвращает false`() {
+        val store = store()
+        assertTrue(store.save(settingsNamed("a")))
+
+        dir.setWritable(false)
+        try {
+            val writable = runCatching { File(dir, "probe").createNewFile() }.getOrDefault(false)
+            assumeTrue("каталог всё ещё доступен на запись, тест неприменим", !writable)
+            assertFalse("провал записи должен быть виден вызывающему", store.save(settingsNamed("b")))
+        } finally {
+            dir.setWritable(true)
+        }
     }
 }

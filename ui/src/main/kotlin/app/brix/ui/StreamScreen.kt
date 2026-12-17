@@ -127,6 +127,15 @@ import app.brix.streaming.StreamStatus
  *  замерах в одном месте; величина выигрыша меряется прибором И4 (§6.7). */
 private const val PREVIEW_DOWNSCALE = 2
 
+/** Наша диагностика в консоли виджета помечается этим префиксом. */
+private const val BRIX_CONSOLE_PREFIX = "[brix]"
+
+/** Консоль чужой страницы в лог по умолчанию НЕ идёт: виджет пишет туда токены
+ *  и данные донатов в произвольной форме, вычистить их нельзя, а лог уезжает в
+ *  диагностике. Включить вручную, когда разбираешь конкретный виджет
+ *  (аудит 09.11, О1). */
+private const val PAGE_CONSOLE = false
+
 // Required for streaming. These gate the preview/stream (C1).
 private val REQUIRED_PERMISSIONS: Array<String> = arrayOf(
     Manifest.permission.CAMERA,
@@ -266,6 +275,7 @@ fun StreamScreen(
     // настройки. Отдельный флаг здесь не годится — он поднимается раньше, чем
     // настройки доезжают до экрана, и в эту щель приглашение и пролезало.
     val settingsReady = !settingsViewModel.isPlaceholder(settings)
+    val twitchIntegration by settingsViewModel.twitchIntegration.collectAsState()
 
     val twitchViewers by settingsViewModel.twitch.viewers.collectAsState()
     val kickViewers by settingsViewModel.kickViewers.collectAsState()
@@ -302,6 +312,8 @@ fun StreamScreen(
                     autoHideHud = settings.appearance.autoHideHud,
                     hud = settings.hud,
                     chat = settings.chat,
+                    twitch = twitchIntegration,
+                    kick = settings.kick,
                     // Сцена решает, что показывать. Пока сцен нет — прежнее
                     // поведение: показываем всё включённое. Так включение сцен
                     // не ломает настройку тем, кто ими не пользуется.
@@ -390,6 +402,8 @@ private fun ImmersiveStream(
     autoHideHud: Boolean,
     hud: app.brix.core.HudConfig,
     chat: app.brix.core.ChatSettings,
+    twitch: app.brix.core.TwitchIntegration,
+    kick: app.brix.core.KickIntegration,
     overlays: List<app.brix.core.OverlayConfig>,
     browserWidgets: List<app.brix.core.BrowserWidgetConfig>,
     /** Картинки — рисуются нативно, без WebView. */
@@ -456,9 +470,12 @@ private fun ImmersiveStream(
             vkChatClient.stop()
         }
     }
-    LaunchedEffect(chat.enabled, chat.twitchChannel) {
-        if (chat.enabled && chat.twitchChannel.isNotBlank()) {
-            twitchChatClient.start(chat.twitchChannel)
+    // Канал может приходить из аккаунта, а не из поля — читаем то, что реально.
+    val twitchChatChannel = chat.twitchChannelFor(twitch)
+    val kickChatChannel = chat.kickChannelFor(kick)
+    LaunchedEffect(chat.enabled, twitchChatChannel) {
+        if (chat.enabled && twitchChatChannel.isNotBlank()) {
+            twitchChatClient.start(twitchChatChannel)
         } else {
             twitchChatClient.stop()
         }
@@ -467,9 +484,9 @@ private fun ImmersiveStream(
         twitchChatClient.setThirdPartyEmotes(chat.thirdPartyEmotes)
         kickChatClient.setThirdPartyEmotes(chat.thirdPartyEmotes)
     }
-    LaunchedEffect(chat.kickEnabled, chat.kickChannel) {
-        if (chat.kickEnabled && chat.kickChannel.isNotBlank()) {
-            kickChatClient.start(chat.kickChannel)
+    LaunchedEffect(chat.kickEnabled, kickChatChannel) {
+        if (chat.kickEnabled && kickChatChannel.isNotBlank()) {
+            kickChatClient.start(kickChatChannel)
         } else {
             kickChatClient.stop()
         }
@@ -499,17 +516,17 @@ private fun ImmersiveStream(
     val twitchConnected by twitchChatClient.connected.collectAsState()
     val kickConnected by kickChatClient.connected.collectAsState()
     val vkConnected by vkChatClient.connected.collectAsState()
-    val chatAnyEnabled = (chat.enabled && chat.twitchChannel.isNotBlank()) ||
-        (chat.kickEnabled && chat.kickChannel.isNotBlank()) ||
+    val chatAnyEnabled = (chat.enabled && twitchChatChannel.isNotBlank()) ||
+        (chat.kickEnabled && kickChatChannel.isNotBlank()) ||
         (
             chat.vkEnabled && chat.vkChannelUrl.isNotBlank() &&
                 chat.vkClientId.isNotBlank() && chat.vkClientSecret.isNotBlank()
             )
     val chatPlatformStatuses = buildList {
-        if (chat.enabled && chat.twitchChannel.isNotBlank()) {
+        if (chat.enabled && twitchChatChannel.isNotBlank()) {
             add(app.brix.streaming.chat.ChatPlatform.TWITCH to twitchConnected)
         }
-        if (chat.kickEnabled && chat.kickChannel.isNotBlank()) {
+        if (chat.kickEnabled && kickChatChannel.isNotBlank()) {
             add(app.brix.streaming.chat.ChatPlatform.KICK to kickConnected)
         }
         if (chat.vkEnabled && chat.vkChannelUrl.isNotBlank() &&
@@ -1384,7 +1401,17 @@ private fun OverlayHost(
                 webChromeClient = object : android.webkit.WebChromeClient() {
                     override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
                         val text = message.message()
-                        android.util.Log.d("Overlay", "[${overlay.id.take(8)}] console: $text (${message.sourceId()}:${message.lineNumber()})")
+                        // В лог идёт только наша диагностика: консоль чужой страницы
+                        // может содержать что угодно, включая токен виджета, а отчёт
+                        // читают чужие люди (аудит 09.11, О1).
+                        if (text.startsWith(BRIX_CONSOLE_PREFIX)) {
+                            android.util.Log.d("Overlay", "[${overlay.id.take(8)}] $text")
+                        } else if (PAGE_CONSOLE) {
+                            android.util.Log.d(
+                                "Overlay",
+                                "[${overlay.id.take(8)}] console: $text (${message.sourceId()}:${message.lineNumber()})",
+                            )
+                        }
                         // Состояние соединения больше не вычитывается из текста
                         // консоли: его сообщает подменённый WebSocket/EventSource
                         // (OverlayJsBridge.onSocketState). Прежний разбор строк был
@@ -1826,7 +1853,7 @@ private fun StatusOverlay(
 private val CORNER_SLOT_PADDING = 16.dp
 private val CORNER_SLOT_SIZE = 50.dp
 
-private const val AUDIO_METER_SEGMENTS = 10
+private const val AUDIO_METER_SEGMENTS = app.brix.streaming.MicLevelMeter.SEGMENTS
 private val AUDIO_METER_SEGMENT = 8.dp
 private val AUDIO_METER_SEGMENT_GAP = 2.dp
 private val AUDIO_METER_ROW_GAP = 2.dp
@@ -1848,8 +1875,8 @@ private val AUDIO_METER_MUTED = Color(0xFF9E9E9E)
  * сегмент горит красным всё это время. Мьют — всё серое, но полоски живые:
  * уровень меряется до глушения, так видно, что микрофон работает.
  *
- * Значения читаются в фазе рисования, а не композиции: перерисовка ≤10 раз/с
- * и только этого холста, без пересборки экрана.
+ * Значения читаются в фазе рисования, а не композиции: перерисовка ≤10 раз/с,
+ * только этого холста и только при смене сегмента или перегрузки.
  *
  * Не в HUD (владелец, 17.09): HUD и так перегружен. Отдельного значка мьюта
  * нет — для этого есть быстрая кнопка (20.09).
@@ -2501,6 +2528,7 @@ private fun SettingsPanelContent(
                 category = category,
                 viewModel = viewModel,
                 onRoute = onRoute,
+                onCategory = onCategoryChange,
                 modifier = Modifier.weight(1f),
             )
             SettingsRoute.StreamProfiles -> StreamProfilesScreen(

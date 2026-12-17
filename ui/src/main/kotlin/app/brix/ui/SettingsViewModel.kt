@@ -11,6 +11,7 @@ import app.brix.core.Ids
 import app.brix.core.Scene
 import app.brix.core.ServerProfile
 import app.brix.core.ServerType
+import app.brix.core.SettingsLoadNotice
 import app.brix.core.SettingsStore
 import app.brix.core.StreamProfile
 import app.brix.core.defaultConnectionPriorities
@@ -33,16 +34,80 @@ import app.brix.streaming.twitch.TWITCH_RTMP_INGEST
 import app.brix.streaming.twitch.TwitchSession
 import app.brix.core.defaultAppSettings
 import app.brix.core.withStreamProfilesEnsured
+import app.brix.core.newServerEnabled
+import app.brix.core.removeServerProfile
+import app.brix.core.upsertServerProfile
+import app.brix.core.secrets.AndroidSecretKey
+import app.brix.core.secrets.SecretVault
+import app.brix.core.secrets.TwitchTokenStore
+import app.brix.core.secrets.TwitchTokens
+import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SettingsViewModel(application: Application) : AndroidViewModel(application) {
     private val store = SettingsStore.create(application)
+
+    /** Контекст приложения для остановки службы эфира: `application` из
+     *  [AndroidViewModel] в этой версии lifecycle приватный, а параметр
+     *  конструктора внутри функций недоступен. */
+    private val appContext = application.applicationContext
+
+    /** Секреты лежат отдельно от настроек, зашифрованными. Ключ создаётся лениво:
+     *  Android Keystore при первом обращении заметно думает, а главный поток на
+     *  старте не должен ждать. */
+    private val vault: SecretVault? by lazy {
+        runCatching {
+            SecretVault(File(application.filesDir, "secrets.bin"), AndroidSecretKey.getOrCreate())
+        }.getOrElse { e ->
+            Log.e("BrixSecrets", "secret vault unavailable; tokens stay in memory", e)
+            null
+        }
+    }
+
+    private val twitchTokenStore: TwitchTokenStore? by lazy { vault?.let(::TwitchTokenStore) }
+
+    @Volatile
+    private var twitchTokens = TwitchTokens()
+
+    /** Twitch с токенами для UI: [settings] хранит только несекретные поля. */
+    private val _twitchIntegration = MutableStateFlow(TwitchIntegration())
+    val twitchIntegration: StateFlow<TwitchIntegration> = _twitchIntegration.asStateFlow()
+
+    private fun publishTwitchIntegration() {
+        _twitchIntegration.value = _settings.value.twitch.withTokens(
+            twitchTokens.access,
+            twitchTokens.refresh,
+            twitchTokens.expiresAtMs,
+        )
+    }
+
+    private fun readStoredTokens(): TwitchTokens =
+        runCatching { twitchTokenStore?.read() ?: TwitchTokens() }.getOrElse { e ->
+            Log.w("BrixSecrets", "twitch token read failed", e)
+            TwitchTokens()
+        }
+
+    private fun writeStoredTokens(tokens: TwitchTokens): Boolean {
+        val store = twitchTokenStore ?: return false
+        return runCatching { store.write(tokens) }.getOrElse { e ->
+            Log.w("BrixSecrets", "twitch token write failed", e)
+            false
+        }
+    }
 
     // Start from defaults so the first composition is instant, then load the
     // persisted settings off the main thread (H13: a synchronous disk + JSON
@@ -72,14 +137,78 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     private val _settingsLoaded = MutableStateFlow(false)
     val settingsLoaded: StateFlow<Boolean> = _settingsLoaded.asStateFlow()
 
+    /** Запись на диск сорвалась — предупреждаем один раз на серию провалов. */
+    private val _settingsSaveFailed = MutableStateFlow(false)
+    val settingsSaveFailed: StateFlow<Boolean> = _settingsSaveFailed.asStateFlow()
+
+    @Volatile
+    private var saveFailureReported = false
+
+    fun dismissSettingsSaveFailure() {
+        _settingsSaveFailed.value = false
+    }
+
+    private fun reportSaveResult(saved: Boolean) {
+        if (saved) {
+            saveFailureReported = false
+            // Диалог мог уже висеть — запись прошла, закрываем.
+            _settingsSaveFailed.value = false
+            return
+        }
+        // Успешное сохранение снова разрешает предупредить.
+        if (!saveFailureReported) {
+            saveFailureReported = true
+            _settingsSaveFailed.value = true
+        }
+    }
+
+    /** Настройки не прочитались — об этом надо сказать, а не молча показать
+     *  пустой список серверов. */
+    private val _settingsLoadNotice = MutableStateFlow<SettingsLoadNotice?>(null)
+    val settingsLoadNotice: StateFlow<SettingsLoadNotice?> = _settingsLoadNotice.asStateFlow()
+
+    fun dismissSettingsLoadNotice() {
+        _settingsLoadNotice.value = null
+    }
+
+    // Single-threaded save queue: two rapid mutations must hit the disk in
+    // mutation order, otherwise an older snapshot can overwrite a newer one.
+    // The conflated state is read INSIDE the queued coroutine.
+    private val saveDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    /** Миграция токенов просит записать очищенный JSON через очередь. */
+    private var migrationNeedsSave = false
+
     private val _kickViewers = MutableStateFlow<Int?>(null)
     val kickViewers: StateFlow<Int?> = _kickViewers.asStateFlow()
 
     val twitch = TwitchSession(
         scope = viewModelScope,
-        read = { _settings.value.twitch },
+        read = {
+            _settings.value.twitch.copy(
+                accessToken = twitchTokens.access,
+                refreshToken = twitchTokens.refresh,
+                expiresAtMs = twitchTokens.expiresAtMs,
+            )
+        },
         write = { value ->
-            _settings.value = _settings.value.copy(twitch = value)
+            val tokens = TwitchTokens(value.accessToken, value.refreshToken, value.expiresAtMs)
+            twitchTokens = tokens
+            viewModelScope.launch(saveDispatcher) {
+                if (!writeStoredTokens(tokens)) {
+                    if (tokens.blank) {
+                        Log.w("BrixSecrets", "twitch tokens not cleared from vault")
+                    } else {
+                        Log.w("BrixSecrets", "twitch tokens not saved to vault")
+                    }
+                }
+            }
+            // В настройках остаются только не секретные поля: кто вошёл, права,
+            // срок. Так токен не попадает ни в JSON, ни в диагностику.
+            _settings.value = _settings.value.copy(
+                twitch = value.copy(accessToken = "", refreshToken = "", expiresAtMs = 0),
+            )
+            publishTwitchIntegration()
             persist()
         },
     )
@@ -88,6 +217,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { app.brix.streaming.DeviceCapabilities.load(application) }
         viewModelScope.launch(Dispatchers.IO) {
             _settings.value = loadSettings()
+            publishTwitchIntegration()
+            if (migrationNeedsSave) {
+                migrationNeedsSave = false
+                viewModelScope.launch(saveDispatcher) {
+                    if (!store.save(_settings.value)) {
+                        Log.w("BrixSecrets", "plaintext tokens not wiped yet; will retry on next launch or save")
+                    }
+                }
+            }
             _settingsLoaded.value = true
             // Зрители нужны только в эфире: вне его опрос раз в минуту будил
             // сеть впустую, в том числе со свёрнутым приложением (аудит 23.09).
@@ -97,7 +235,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val kick = OkHttpKickChannelResolver()
             while (true) {
                 val s = _settings.value
-                val slug = s.chat.kickChannel.trim()
+                val slug = s.chat.kickChannelFor(s.kick)
                 _kickViewers.value = if (s.hud.showViewers && s.chat.kickEnabled && slug.isNotEmpty() && isLive()) {
                     kick.viewers(slug)
                 } else {
@@ -109,6 +247,42 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun isLive(): Boolean = app.brix.streaming.StreamController.current()?.isStreaming == true
+
+    /**
+     * Сделать сервер активным, погасив эфир на прежнем. Сначала гаснет поток,
+     * потом меняется сервер, иначе HUD покажет новый адрес при живом старом.
+     */
+    fun switchActiveServer(id: String) {
+        viewModelScope.launch {
+            stopStreamIfActive()
+            setActiveServer(id)
+        }
+    }
+
+    private suspend fun stopStreamIfActive() {
+        val current = app.brix.streaming.StreamController.current()
+        val status = current?.state?.value?.status
+        if (current != null && status != null && status != app.brix.streaming.StreamStatus.Idle) {
+            withContext(Dispatchers.IO) { current.stop() }
+            app.brix.streaming.StreamService.stop(appContext)
+        }
+    }
+
+    /** Эфир не в Idle — смену сервера надо подтверждать. */
+    fun isStreamActive(): Boolean {
+        val status = app.brix.streaming.StreamController.current()?.state?.value?.status ?: return false
+        return status != app.brix.streaming.StreamStatus.Idle
+    }
+
+    /** То же состояние, но реактивное — для текстов диалогов, открытых во время эфира. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val streamActive: StateFlow<Boolean> = app.brix.streaming.StreamController.currentFlow
+        .flatMapLatest { streamer ->
+            streamer?.state ?: flowOf(app.brix.streaming.StreamState())
+        }
+        .map { it.status != app.brix.streaming.StreamStatus.Idle }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val kick = KickSession(
         scope = viewModelScope,
@@ -134,14 +308,17 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             type = ServerType.RTMP,
             baseUrl = target.url,
             streamId = target.key,
-            enabled = s.serverProfiles.none { it.enabled },
+            enabled = newServerEnabled(s.serverProfiles),
         )
         saveServerProfile(profile)
         return true
     }
 
     fun updateTwitchWants(value: TwitchIntegration) {
-        _settings.value = _settings.value.copy(twitch = value)
+        _settings.value = _settings.value.copy(
+            twitch = value.copy(accessToken = "", refreshToken = "", expiresAtMs = 0),
+        )
+        publishTwitchIntegration()
         persist()
     }
 
@@ -155,7 +332,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             type = ServerType.RTMP,
             baseUrl = TWITCH_RTMP_INGEST,
             streamId = key,
-            enabled = s.serverProfiles.none { it.enabled },
+            enabled = newServerEnabled(s.serverProfiles),
         )
         saveServerProfile(profile)
         return true
@@ -166,21 +343,50 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         result.exceptionOrNull()?.let { e ->
             Log.e("SettingsViewModel", "Settings file corrupt, resetting to defaults", e)
         }
+        store.lastLoadNotice?.let { notice ->
+            Log.w("SettingsViewModel", "settings load notice=$notice copy=${store.lastBrokenCopyName}")
+            _settingsLoadNotice.value = notice
+        }
+        // Восстановление из .bak пишет файл обратно; если не вышло — об этом тоже надо сказать.
+        if (store.lastSaveFailed) reportSaveResult(false)
         // Пустой список профилей чинится подстановкой одного профиля, а не
         // сбросом всего файла: серверы, оверлеи и раскладка кнопок к нему
         // отношения не имеют и терять их незачем.
-        return result.getOrNull()?.withStreamProfilesEnsured() ?: defaultAppSettings()
+        return migrateTwitchTokens(result.getOrNull()?.withStreamProfilesEnsured() ?: defaultAppSettings())
     }
 
-    // Single-threaded save queue: two rapid mutations must hit the disk in
-    // mutation order, otherwise an older snapshot can overwrite a newer one
-    //. The conflated state is read INSIDE the queued coroutine.
-    private val saveDispatcher = Dispatchers.IO.limitedParallelism(1)
+    /** Первый запуск после обновления: токены из JSON переезжают в хранилище. */
+    private fun migrateTwitchTokens(settings: AppSettings): AppSettings {
+        twitchTokens = readStoredTokens()
+        val plain = settings.twitch
+        val hasPlainTokens = plain.accessToken.isNotBlank() || plain.refreshToken.isNotBlank()
+        if (!hasPlainTokens) return settings
+        // Более свежие токены главнее: так переживает сценарий «откат версии, вход
+        // заново, обновление» — старый APK положил новые токены в JSON.
+        val plainIsNewer = plain.expiresAtMs > twitchTokens.expiresAtMs
+        if (hasPlainTokens && plain.refreshToken.isNotBlank() && (twitchTokens.blank || plainIsNewer)) {
+            val moved = TwitchTokens(plain.accessToken, plain.refreshToken, plain.expiresAtMs)
+            if (!writeStoredTokens(moved)) {
+                // Не стираем единственную копию токенов, если vault не записался:
+                // попробуем перенести их при следующем запуске.
+                twitchTokens = moved
+                Log.w("BrixSecrets", "twitch tokens not moved to vault; will retry")
+                return settings
+            }
+            twitchTokens = moved
+            Log.w("BrixSecrets", "twitch tokens moved to the vault")
+        }
+        val cleaned = settings.copy(
+            twitch = plain.copy(accessToken = "", refreshToken = "", expiresAtMs = 0),
+        )
+        migrationNeedsSave = true
+        return cleaned
+    }
 
     /** Persist to disk on a background thread — never blocks the main loop. */
     private fun persist() {
         viewModelScope.launch(saveDispatcher) {
-            store.save(_settings.value)
+            reportSaveResult(store.save(_settings.value))
         }
     }
 
@@ -199,7 +405,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         debouncedPersistJob?.cancel()
         debouncedPersistJob = viewModelScope.launch(saveDispatcher) {
             delay(delayMs)
-            store.save(_settings.value)
+            reportSaveResult(store.save(_settings.value))
         }
     }
 
@@ -259,23 +465,28 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun saveServerProfile(profile: ServerProfile) {
-        // Порядок сохраняем: раньше правка вырезала профиль и дописывала в
-        // конец, то есть любое сохранение переставляло его в списке. С
-        // тумблером прямо в списке это стало видно сразу — строка уезжала
-        // вниз под пальцем.
-        val current = _settings.value.serverProfiles
-        val updated = if (current.any { it.id == profile.id }) {
-            current.map { if (it.id == profile.id) profile else it }
-        } else {
-            current + profile
-        }
-        _settings.value = _settings.value.copy(serverProfiles = updated)
+        // Порядок и «активен ровно один» — правила в core, с тестами.
+        _settings.value = _settings.value.copy(
+            serverProfiles = upsertServerProfile(_settings.value.serverProfiles, profile),
+        )
         persist()
     }
 
     fun deleteServerProfile(id: String) {
+        val deletingActive = _settings.value.serverProfiles.any { it.id == id && it.enabled }
+        if (deletingActive && isStreamActive()) {
+            viewModelScope.launch {
+                stopStreamIfActive()
+                deleteServerNow(id)
+            }
+        } else {
+            deleteServerNow(id)
+        }
+    }
+
+    private fun deleteServerNow(id: String) {
         _settings.value = _settings.value.copy(
-            serverProfiles = _settings.value.serverProfiles.filterNot { it.id == id },
+            serverProfiles = removeServerProfile(_settings.value.serverProfiles, id),
         )
         persist()
     }

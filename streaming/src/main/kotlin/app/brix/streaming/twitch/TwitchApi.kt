@@ -8,7 +8,7 @@ import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
-const val TWITCH_CLIENT_ID = ""
+const val TWITCH_CLIENT_ID = "e2f6gvxvbcnbqon2y6gse2gb5apdhu"
 
 const val TWITCH_RTMP_INGEST = "rtmp://live.twitch.tv/app"
 

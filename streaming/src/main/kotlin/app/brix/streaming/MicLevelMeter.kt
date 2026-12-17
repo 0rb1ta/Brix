@@ -63,6 +63,8 @@ class MicLevelMeter(
         // перерисовывался ~13 раз/с, пока в комнате есть звук (стенд 04.10).
         // Наружу идёт максимум за окно, а не последний кадр: иначе пик слова,
         // пришедшийся между публикациями, на экран не попадал бы вовсе.
+        // Уровень квантуется по сегментам индикатора: даже новый float в пределах
+        // того же сегмента не должен перерисовывать Canvas.
         levelL = max(scale(peakL), levelL - decayPerFrame)
         levelR = if (stereo) max(scale(peakR), levelR - decayPerFrame) else levelL
         windowL = max(windowL, levelL)
@@ -77,9 +79,11 @@ class MicLevelMeter(
 
         // Начало перегрузки публикуется сразу, не дожидаясь окна.
         if (now - lastPublish >= PUBLISH_MS || (clipped && !_clipping.value)) {
-            _left.value = windowL
-            _right.value = windowR
-            _clipping.value = clipped
+            val left = segmentLevel(windowL)
+            val right = segmentLevel(windowR)
+            if (left != _left.value) _left.value = left
+            if (right != _right.value) _right.value = right
+            if (clipped != _clipping.value) _clipping.value = clipped
             lastPublish = now
             windowL = levelL
             windowR = levelR
@@ -108,9 +112,16 @@ class MicLevelMeter(
     }
 
     companion object {
+        /** Сколько сегментов рисует индикатор; сюда же квантуется публикация. */
+        const val SEGMENTS = 10
         private const val PUBLISH_MS = 100L
         private const val CLIP_HOLD_MS = 1_500L
         private const val CLIP_SAMPLE = 32_000
+
+        internal fun segment(level: Float): Int =
+            (level.coerceIn(0f, 1f) * SEGMENTS).toInt().coerceIn(0, SEGMENTS)
+
+        private fun segmentLevel(level: Float): Float = segment(level) / SEGMENTS.toFloat()
 
         /** Децибелы, а не линейная шкала: на линейной голос почти всё время висит
          *  в нижней десятой части полоски. −60 дБ и тише — ноль. */

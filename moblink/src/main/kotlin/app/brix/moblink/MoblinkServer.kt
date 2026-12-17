@@ -82,7 +82,7 @@ class MoblinkServer(
 
     override fun onClose(conn: WebSocket, code: Int, reason: String, remote: Boolean) {
         val state = relays.remove(conn) ?: return
-        Log.i(TAG, "moblink: relay disconnected name=${safe(state.name)} code=$code reason=${safe(reason)}")
+        Log.i(TAG, "moblink: relay disconnected id=${state.relayId.ifEmpty { "?" }} code=$code reason=${safe(reason)}")
         if (state.identified) {
             listener?.onRelayTunnelClosed(state.relayId)
             listener?.onRelayListChanged()
@@ -96,7 +96,7 @@ class MoblinkServer(
             is MessageToStreamer.Response -> handleResponse(conn, state, parsed)
             // Сам текст не пишем: до аутентификации его шлёт кто угодно из
             // локальной сети, а тег Moblink уезжает в диагностику (аудит 23.09).
-            null -> Log.w(TAG, "moblink: failed to parse message from ${safe(state.name).ifEmpty { "?" }} len=${message.length}")
+            null -> Log.w(TAG, "moblink: failed to parse message from id=${state.relayId.ifEmpty { "?" }} len=${message.length}")
         }
     }
 
@@ -108,7 +108,7 @@ class MoblinkServer(
         val expected = MoblinkAuth.calculateAuthentication(password, state.salt, state.challenge)
         if (msg.authentication != expected) {
             send(conn, MessageToRelay.Identified(MoblinkResult.WrongPassword))
-            Log.w(TAG, "moblink: relay sent wrong password (name=${safe(msg.name)})")
+            Log.w(TAG, "moblink: relay sent wrong password")
             conn.close(CLOSE_WRONG_PASSWORD, "wrong password")
             return
         }
@@ -131,7 +131,7 @@ class MoblinkServer(
     private fun handleResponse(conn: WebSocket, state: RelayState, msg: MessageToStreamer.Response) {
         if (!state.identified) return
         if (msg.result != MoblinkResult.Ok) {
-            Log.w(TAG, "moblink: ${safe(state.name)} request ${msg.id} failed: ${msg.result.wireName}")
+            Log.w(TAG, "moblink: relay id=${state.relayId} request ${msg.id} failed: ${msg.result.wireName}")
             return
         }
         when (val data = msg.data) {
@@ -139,7 +139,7 @@ class MoblinkServer(
                 if (msg.id != state.pendingStartTunnelId) return
                 val host = conn.getRemoteSocketAddress()?.address?.hostAddress ?: return
                 // Без адреса туннеля: тег в белом списке диагностики.
-                Log.i(TAG, "moblink: tunnel ready ${safe(state.name)} port=${data.port}")
+                Log.i(TAG, "moblink: tunnel ready id=${state.relayId} port=${data.port}")
                 listener?.onRelayTunnelReady(state.relayId, state.name, host, data.port)
             }
             is MoblinkResponseData.Status -> {

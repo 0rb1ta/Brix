@@ -162,4 +162,44 @@ class KickChatClientTest {
 
         assertEquals(1, sockets.size)
     }
+
+    @Test
+    fun `эмодзи Kick грузятся после резолва user id только при включённом переключателе`() = runTest {
+        val scope = TestScope(testScheduler)
+        val asked = mutableListOf<String>()
+        val emotes = ThirdPartyEmotes(
+            scope,
+            EmoteHttp { url ->
+                asked += url
+                ""
+            },
+        )
+        val sockets = mutableListOf<FakeKickSocket>()
+        val client = KickChatClient(
+            scope = scope,
+            socketFactory = { _, listener ->
+                FakeKickSocket().also {
+                    it.listener = listener
+                    sockets += it
+                }
+            },
+            channelResolver = KickChannelResolver { slug ->
+                KickChatroomInfo(
+                    chatroomId = "${slug}Room",
+                    chatroomChannelId = "${slug}Chan",
+                    userId = "676",
+                )
+            },
+            thirdPartyEmotes = emotes,
+        )
+
+        client.start("kaysan")
+        advanceUntilIdle()
+        assertTrue("выключенный переключатель — сеть не трогаем", asked.isEmpty())
+
+        client.setThirdPartyEmotes(true)
+        advanceUntilIdle()
+        assertTrue(asked.any { it.contains("api.betterttv.net") && it.endsWith("/users/kick/676") })
+        assertTrue(asked.any { it.contains("7tv.io") && it.endsWith("/users/kick/676") })
+    }
 }

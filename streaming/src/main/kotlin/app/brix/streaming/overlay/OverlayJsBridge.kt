@@ -128,13 +128,17 @@ class OverlayJsBridge(
      *  alert image. */
     @JavascriptInterface
     fun onAlert(imageUrl: String, audioUrlsJson: String?, durationMs: Long, text: String?, username: String?, amount: String?) {
+        // В лог — хост и длины, без адреса и без содержимого доната: диагностика
+        // уезжает чужим людям (аудит 09.11, О1).
         android.util.Log.w(
             "Overlay",
-            "bridge: onAlert img=$imageUrl audio=$audioUrlsJson dur=$durationMs text=$text username=$username amount=$amount",
+            "bridge: onAlert host=${hostForLog(imageUrl)} audio=${audioUrlsJson?.length ?: 0} " +
+                "dur=$durationMs textLen=${text?.length ?: 0} userLen=${username?.length ?: 0} " +
+                "amountLen=${amount?.length ?: 0}",
         )
         if (!enabled || imageUrl.isBlank()) return
         if (!allowedMediaUrl(imageUrl)) {
-            android.util.Log.w("Overlay", "bridge: картинка не с домена виджета, в эфир не пускаем — $imageUrl")
+            android.util.Log.w("Overlay", "bridge: картинка не с домена виджета, в эфир не пускаем — ${hostForLog(imageUrl)}")
             return
         }
         val media = OverlayController.AlertMedia(
@@ -169,7 +173,7 @@ class OverlayJsBridge(
     @JavascriptInterface
     fun onLateAudio(audioUrlsJson: String?) {
         val urls = parseAudioUrls(audioUrlsJson).filter(::allowedMediaUrl)
-        android.util.Log.w("Overlay", "bridge: onLateAudio audio=$audioUrlsJson")
+        android.util.Log.w("Overlay", "bridge: onLateAudio count=${urls.size}")
         if (!enabled || urls.isEmpty()) return
         controller.playAdditionalAudio(
             urls,
@@ -201,7 +205,7 @@ class OverlayJsBridge(
                 // Хост главного фрейма — эталон, с которым сверяется медиа
                 // алертов (см. allowedMediaUrl).
                 url?.let { pageHost = runCatching { java.net.URI(it).host }.getOrNull() ?: pageHost }
-                android.util.Log.d("Overlay", "bridge: page finished $url — injecting observer")
+                android.util.Log.d("Overlay", "bridge: page finished ${hostForLog(url ?: "")} — injecting observer")
                 view?.evaluateJavascript(ALERT_OBSERVER_JS, null)
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                     // Fallback for WebView versions without document-start injection —
@@ -233,7 +237,7 @@ class OverlayJsBridge(
             ): android.webkit.WebResourceResponse? {
                 val url = request?.url?.toString()
                 if (url != null && AUDIO_URL_RE.containsMatchIn(url)) {
-                    android.util.Log.w("Overlay", "probe: audio request $url")
+                    android.util.Log.w("Overlay", "probe: audio request ${hostForLog(url)}")
                 }
                 return null
             }
@@ -276,7 +280,7 @@ class OverlayJsBridge(
                         var url = '';
                         if (opts && typeof opts === 'object') url = opts.url || opts.URL || '';
                         else if (typeof arguments[1] === 'string') url = arguments[1];
-                        console.log('[brix] createSound hook url=', url);
+                        console.log('[brix] createSound hook host=', (url || '').split('://').pop().split('/')[0].split('@').pop(), 'len=', (url || '').length);
                         if (url) {
                             window.__brixSounds = window.__brixSounds || [];
                             window.__brixSounds.push({url: url, at: Date.now()});
@@ -388,7 +392,7 @@ class OverlayJsBridge(
                         try {
                             var url = this.currentSrc || this.src || '';
                             if (url) {
-                                console.log('[brix] media play hook url=', url);
+                                console.log('[brix] media play hook host=', (url || '').split('://').pop().split('/')[0].split('@').pop(), 'len=', (url || '').length);
                                 window.__brixSounds = window.__brixSounds || [];
                                 window.__brixSounds.push({url: url, at: Date.now()});
                                 if (window.__brixSounds.length > 20) window.__brixSounds.shift();
@@ -408,7 +412,7 @@ class OverlayJsBridge(
                 if (window.speechSynthesis && window.speechSynthesis.speak && !window.speechSynthesis.__brixWrapped) {
                     var origSpeak = window.speechSynthesis.speak.bind(window.speechSynthesis);
                     window.speechSynthesis.speak = function(utterance){
-                        try { console.log('[brix] speechSynthesis.speak text=', utterance && utterance.text); } catch (e2) {}
+                        try { console.log('[brix] speechSynthesis.speak len=', utterance && utterance.text ? utterance.text.length : 0); } catch (e2) {}
                         return origSpeak(utterance);
                     };
                     window.speechSynthesis.__brixWrapped = true;
@@ -468,7 +472,7 @@ class OverlayJsBridge(
                 if (window.Audio && !window.Audio.__brixProbed) {
                     var OrigAudio = window.Audio;
                     var Wrapped = function(src){
-                        try { console.log('[brix] probe new Audio src=', src || ''); } catch (e) {}
+                        try { console.log('[brix] probe new Audio len=', (src || '').length); } catch (e) {}
                         return new OrigAudio(src);
                     };
                     Wrapped.prototype = OrigAudio.prototype;
@@ -546,7 +550,7 @@ class OverlayJsBridge(
                 // Once the username/amount are isolated, drop the title line
                 // from the message body so it isn't shown twice.
                 var message = username ? fullText.split('\n').slice(1).join('\n').trim() : fullText;
-                console.log('[brix] alert img:', src, 'audio:', JSON.stringify(audioUrls), 'username:', username, 'amount:', amount, 'message:', message);
+                console.log('[brix] alert img host=', (src || '').split('://').pop().split('/')[0].split('@').pop(), 'audio=', audioUrls.length, 'hasUser=', !!username, 'hasAmount=', !!amount, 'textLen=', message ? message.length : 0);
                 try { window.AndroidOverlayBridge.onAlert(src, JSON.stringify(audioUrls), 5000, message, username, amount); } catch(e){ console.log('[brix] onAlert err', e); }
                 // A paid TTS/voice readout is generated server-side and can
                 // arrive well after the alert image (observed: ~2.8s later on
@@ -559,7 +563,7 @@ class OverlayJsBridge(
                 setTimeout(function(){
                     var late = collectAudioUrls();
                     if (late.length > 0) {
-                        console.log('[brix] late audio:', JSON.stringify(late));
+                        console.log('[brix] late audio count=', late.length);
                         try { window.AndroidOverlayBridge.onLateAudio(JSON.stringify(late)); } catch(e){ console.log('[brix] onLateAudio err', e); }
                     }
                 }, 3500);

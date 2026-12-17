@@ -33,6 +33,12 @@ internal class SrtlaReconnectController(
         /** Ручное переподключение из Failed: новая сессия и переход в Connecting. */
         fun restartFromFailed(): Boolean
 
+        /** Конвейер остановлен (исчерпание/фатальная ошибка): нужен полный старт. */
+        fun needsFullRestart(): Boolean
+
+        /** Полный старт из Failed вместо транспортного reconnect. */
+        fun restartFullStream()
+
         /** Номер попытки для HUD и уведомления. */
         fun onAttempt(attempt: Int)
 
@@ -99,7 +105,13 @@ internal class SrtlaReconnectController(
             SessionPhase.Preparing,
             SessionPhase.Connecting,
             -> Unit
-            SessionPhase.Failed -> if (!host.restartFromFailed()) return
+            SessionPhase.Failed -> {
+                if (host.needsFullRestart()) {
+                    host.restartFullStream()
+                    return
+                }
+                if (!host.restartFromFailed()) return
+            }
             else -> return
         }
         host.reconnectTransport()

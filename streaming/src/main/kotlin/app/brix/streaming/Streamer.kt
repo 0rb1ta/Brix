@@ -74,16 +74,9 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
     @Volatile
     private var prepared = false
 
-    /** Кодек, запечённый в энкодер последним prepare(): битрейт меняется на
-     *  лету, кодек — нет, его смена требует пересборки. */
+    /** Параметры энкодера, запечённые последним prepare(). */
     @Volatile
-    private var appliedCodec: Codec? = null
-
-    /** Интервал ключевых кадров, запечённый последним prepare(). Как и кодек,
-     *  на лету не меняется, поэтому его правка тоже требует пересборки —
-     *  иначе настройка молча не применялась бы до перезапуска приложения. */
-    @Volatile
-    private var appliedKeyframeSec: Int? = null
+    private var appliedConfig: PreparedEncoderConfig? = null
 
     private val opsScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -98,6 +91,8 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
         profileFps = { profile?.video?.fps ?: 30 },
         isReleased = { isReleased },
         updateState = { transform -> _state.update(transform) },
+        onGlPipelineReset = { overlays.onGlPipelineReset() },
+        onGlPipelineStarted = { overlays.onGlPipelineStarted() },
     )
 
     // Отличить «не смогли подключиться с первого раза» от «оборвалось посреди
@@ -184,8 +179,15 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
         if (!session.matches(activeGen)) return
         if (!updateSession(SessionPhase.Connecting)) return
         isReconnectAttempt = true
+        // Без превью и записи stopStream() гасит GL-цепочку — оверлеи надо
+        // перецепить (issue #3).
+        val glTorn = !stream.isOnPreview && !stream.isRecording
         runCatching { stream.stopStream() }
+        if (glTorn) overlays.onGlPipelineReset()
         stream.startStream(url)
+        // Превью может не вернуться (нет поверхности) — постоянные оверлеи
+        // всё равно должны попасть в новую GL-цепочку.
+        if (glTorn) overlays.onGlPipelineStarted()
         // stopStream() выше гасит захват с камеры, иначе эфир вернулся бы с
         // замороженной картинкой.
         camera.resumePreviewIfDetached()
@@ -215,19 +217,25 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
         // пересборки; сюда, как и остальные правки, они не доехали, поэтому
         // старт RTMP/WHIP падал с «Failed to prepare stream» ВСЕГДА.
         // Знание не новое: тот же отказ ловили в поле 31.08 на смене кодека.
-        val wantCodec = profile?.video?.codec ?: VideoSettings().codec
-        val wantKeyframe = profile?.video?.keyframeIntervalSec ?: VideoSettings().keyframeIntervalSec
-        if (prepared && appliedCodec == wantCodec && appliedKeyframeSec == wantKeyframe) return true
+        val currentProfile = profile
+        val audio = audioSettings
+        val wantConfig = PreparedEncoderConfig.of(currentProfile, audio)
+        if (prepared && appliedConfig == wantConfig) return true
         if (prepared && stream.isStreaming) {
-            Log.w(tag, "prepare: смена кодека $appliedCodec -> $wantCodec отложена до остановки эфира")
+            Log.w(tag, "prepare: новые параметры энкодера отложены до остановки эфира")
             return true
         }
         val restorePreview = stream.isOnPreview
+        // RootEncoder гасит GL в stopPreview только без эфира (его здесь нет —
+        // проверено выше) и без записи. Превью вернётся ниже, и в пересозданную
+        // цепочку оверлеи надо добавить заново (issue #3).
+        val glTorn = restorePreview && !stream.isRecording
         runCatching { if (stream.isOnPreview) stream.stopPreview() }
+        if (glTorn) overlays.onGlPipelineReset()
         prepared = false
         return try {
-            val p = profile?.video ?: VideoSettings()
-            val a = audioSettings
+            val p = currentProfile?.video ?: VideoSettings()
+            val a = audio
             // See SrtlaStreamer.prepare() — force hardware for video only;
             // forcing it for audio too breaks prepare on devices with no
             // hardware AAC encoder (confirmed on a real device).
@@ -254,8 +262,7 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
                 bitrate = a.bitrateKbps * 1000,
             )
             prepared = videoOk && audioOk
-            if (prepared) appliedCodec = p.codec
-            appliedKeyframeSec = p.keyframeIntervalSec
+            if (prepared) appliedConfig = wantConfig
             if (restorePreview) {
                 // Превью гасили ради пересборки — вернуть, иначе экран замрёт
                 // на последнем кадре и пользователь решит, что камера умерла.
@@ -428,6 +435,8 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
         uptime.stop()
         recorder.stop()
         if (stream.isStreaming) stream.stopStream()
+        // Без превью stopStream() гасит и GL-цепочку — оверлеи надо перецепить.
+        if (!stream.isOnPreview) overlays.onGlPipelineReset()
         updateSession(SessionPhase.Stopping, gen)
         updateSession(SessionPhase.Released, gen)
         _state.update { it.stopped() }
@@ -457,9 +466,14 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
         }
         if (session.phase != SessionPhase.Connecting && !updateSession(SessionPhase.Connecting)) return
         isReconnectAttempt = true
+        // Без превью и записи stopStream() гасит GL-цепочку — оверлеи надо
+        // перецепить (issue #3).
+        val glTorn = !stream.isOnPreview && !stream.isRecording
         runCatching { stream.stopStream() }
+        if (glTorn) overlays.onGlPipelineReset()
         _state.update { it.copy(status = StreamStatus.Connecting, phase = session.phase, error = null) }
         stream.startStream(url)
+        if (glTorn) overlays.onGlPipelineStarted()
         camera.resumePreviewIfDetached()
     }
 
@@ -655,8 +669,7 @@ class Streamer(context: Context) : ConnectChecker, LiveStreamer {
         if (isReleased) return
         isReleased = true
         prepared = false
-        appliedCodec = null
-        appliedKeyframeSec = null
+        appliedConfig = null
         uptime.stop()
         recorder.stop()
         overlays.release()

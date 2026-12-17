@@ -39,4 +39,81 @@ class ProfileEditingTest {
         assertEquals(5, wifi.weight)
         assertFalse(wifi.enabled)
     }
+
+    // --- И2 (аудит 09.11): новый сервер из редактора не делает второй активный ---
+
+    private fun server(id: String, enabled: Boolean = false) = ServerProfile(
+        id = id,
+        name = id,
+        type = ServerType.SRTLA,
+        baseUrl = "srtla://$id:5000",
+        enabled = enabled,
+    )
+
+    @Test
+    fun `включённый сервер из редактора выключает остальные`() {
+        val result = upsertServerProfile(
+            current = listOf(server("a", enabled = true), server("b")),
+            profile = server("c", enabled = true),
+        )
+
+        assertEquals(listOf("c"), result.filter { it.enabled }.map { it.id })
+        assertEquals("порядок не должен меняться", listOf("a", "b", "c"), result.map { it.id })
+    }
+
+    @Test
+    fun `выключенный сервер не трогает активный`() {
+        val result = upsertServerProfile(
+            current = listOf(server("a", enabled = true), server("b", enabled = true)),
+            profile = server("b", enabled = false),
+        )
+
+        assertEquals(listOf("a"), result.filter { it.enabled }.map { it.id })
+        assertEquals(listOf("a", "b"), result.map { it.id })
+    }
+
+    @Test
+    fun `правка активного сервера не переставляет его в конец`() {
+        val result = upsertServerProfile(
+            current = listOf(server("a", enabled = true), server("b")),
+            profile = server("a", enabled = true),
+        )
+
+        assertEquals(listOf("a", "b"), result.map { it.id })
+        assertEquals(listOf("a"), result.filter { it.enabled }.map { it.id })
+    }
+
+    @Test
+    fun `удаление активного сервера делает активным следующий`() {
+        val result = removeServerProfile(
+            listOf(server("a", enabled = true), server("b"), server("c")),
+            id = "a",
+        )
+
+        assertEquals(listOf("b", "c"), result.map { it.id })
+        assertEquals(listOf("b"), result.filter { it.enabled }.map { it.id })
+    }
+
+    @Test
+    fun `удаление неактивного сервера не меняет активный`() {
+        val result = removeServerProfile(
+            listOf(server("a", enabled = true), server("b")),
+            id = "b",
+        )
+
+        assertEquals(listOf("a"), result.map { it.id })
+        assertEquals(listOf("a"), result.filter { it.enabled }.map { it.id })
+    }
+
+    @Test
+    fun `удаление последнего сервера даёт пустой список`() {
+        assertTrue(removeServerProfile(listOf(server("a", enabled = true)), id = "a").isEmpty())
+    }
+
+    @Test
+    fun `новый сервер включается только без активного`() {
+        assertFalse(newServerEnabled(listOf(server("a", enabled = true))))
+        assertTrue(newServerEnabled(listOf(server("a"))))
+        assertTrue(newServerEnabled(emptyList()))
+    }
 }

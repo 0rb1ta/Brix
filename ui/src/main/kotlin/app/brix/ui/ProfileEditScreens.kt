@@ -413,6 +413,7 @@ fun ServerProfileEditScreen(
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settings.collectAsState()
+    val streamActive by viewModel.streamActive.collectAsState()
     val server = profileId?.let { id -> settings.serverProfiles.firstOrNull { it.id == id } }
 
     var name by rememberSaveable { mutableStateOf(server?.name ?: "") }
@@ -420,7 +421,9 @@ fun ServerProfileEditScreen(
     var streamKey by rememberSaveable { mutableStateOf(server?.streamId ?: "") }
     var keyVisible by rememberSaveable { mutableStateOf(false) }
     var type by rememberSaveable { mutableStateOf(server?.type ?: ServerType.SRTLA) }
-    var enabled by rememberSaveable { mutableStateOf(server?.enabled ?: true) }
+    var enabled by rememberSaveable {
+        mutableStateOf(server?.enabled ?: app.brix.core.newServerEnabled(settings.serverProfiles))
+    }
     var latency by rememberSaveable { mutableStateOf((server?.latencyMs ?: 2000).toString()) }
     var preferIpv4 by rememberSaveable { mutableStateOf(server?.preferIpv4 ?: false) }
     // Удаление сервера необратимо и стоит рядом с кнопкой сохранения: спрашиваем,
@@ -636,6 +639,8 @@ fun ServerProfileEditScreen(
     }
 
     if (confirmDelete && profileId != null) {
+        val live = server?.enabled == true && streamActive
+        val lastServer = settings.serverProfiles.size == 1 && server?.enabled == true
         BrixDialog(
             title = stringResource(R.string.dialog_delete_server_title),
             onDismiss = { confirmDelete = false },
@@ -647,6 +652,24 @@ fun ServerProfileEditScreen(
                 viewModel.deleteServerProfile(profileId)
                 onBack()
             },
-        )
+        ) {
+            if (live) {
+                Text(
+                    text = stringResource(R.string.dialog_delete_server_stream),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (live && lastServer) {
+                Spacer(Modifier.height(8.dp))
+            }
+            if (lastServer) {
+                Text(
+                    text = stringResource(R.string.dialog_delete_server_last_enabled),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
     }
 }

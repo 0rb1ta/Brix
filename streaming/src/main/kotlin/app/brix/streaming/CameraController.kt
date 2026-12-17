@@ -49,6 +49,10 @@ internal class CameraController(
     private val profileFps: () -> Int,
     private val isReleased: () -> Boolean,
     private val updateState: ((StreamState) -> StreamState) -> Unit,
+    /** GL-цепочка RootEncoder разрушена: фильтры оверлеев из неё выпали. */
+    private val onGlPipelineReset: () -> Unit = {},
+    /** GL-цепочка поднята заново — постоянные оверлеи надо вернуть. */
+    private val onGlPipelineStarted: () -> Unit = {},
 ) {
     private val tag = "BrixStream"
 
@@ -186,6 +190,8 @@ internal class CameraController(
                 surfaceView.holder.surface.isValid
             ) {
                 runCatching { stream.stopPreview() }
+                // Этот путь тоже гасит GL, когда нет ни эфира, ни записи.
+                if (!stream.isRecording) onGlPipelineReset()
             }
             if (!stream.isOnPreview && surfaceView.holder.surface.isValid) {
                 dropDeadScreenSource()
@@ -193,6 +199,7 @@ internal class CameraController(
                 lastStartedWidth = pw
                 lastStartedHeight = ph
                 applyPostPreviewCameraSetup()
+                onGlPipelineStarted()
             }
         } catch (e: Exception) {
             // Раньше здесь было молчаливое проглатывание: сбой камеры или
@@ -227,7 +234,12 @@ internal class CameraController(
 
     fun stopPreview() {
         try {
-            if (stream.isOnPreview) stream.stopPreview()
+            if (stream.isOnPreview) {
+                // RootEncoder гасит GL только когда нет ни эфира, ни записи.
+                val glStops = !stream.isStreaming && !stream.isRecording
+                stream.stopPreview()
+                if (glStops) onGlPipelineReset()
+            }
         } catch (e: Exception) {
             Log.e(tag, "stopPreview failed", e)
         }
@@ -247,6 +259,7 @@ internal class CameraController(
         runCatching {
             stream.startPreview(surface, lastPreviewWidth, lastPreviewHeight)
             applyPostPreviewCameraSetup()
+            onGlPipelineStarted()
         }.onFailure { Log.e(tag, "preview restore failed: ${it.message}") }
     }
 

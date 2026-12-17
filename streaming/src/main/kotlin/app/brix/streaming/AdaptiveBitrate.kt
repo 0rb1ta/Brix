@@ -65,7 +65,11 @@ class AdaptiveBitrateSrtBelabox(
     @Synchronized
     fun configure(target: Long, min: Long, initial: Long) {
         targetBitrate = target
-        minimumBitrate = min
+        // Минимум выше целевого — не «странные настройки», а падение: update()
+        // зовёт coerceIn(min, target), и Kotlin кидает исключение на пустом
+        // диапазоне. Приходит это не только из редактора: импорт по ссылке и
+        // настройки старых версий проверку не проходят (аудит 09.11, Т2).
+        minimumBitrate = min.coerceAtMost(target)
         initialBitrate = initial
         currentBitrate = initial
         sendBufferSizeAverage = 0.0

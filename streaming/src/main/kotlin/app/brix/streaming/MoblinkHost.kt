@@ -38,6 +38,11 @@ internal class MoblinkHost(
         this.settings = settings
     }
 
+    /** Номер канала для диагностики: имя релея в лог не пускаем. Номер
+     *  закрепляется за relayId, чтобы переподключение не меняло тип канала. */
+    private val relaySlotByRelay = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val nextRelaySlot = java.util.concurrent.atomic.AtomicInteger(0)
+
     /** Пробросить релеям адрес приёмника, как только он стал известен. */
     fun startTunnels(host: String, port: Int) {
         server?.startTunnels(host, port)
@@ -50,7 +55,10 @@ internal class MoblinkHost(
         newServer.listener = object : MoblinkServer.Listener {
             override fun onRelayTunnelReady(relayId: String, name: String, host: String, port: Int) {
                 if (!sessionActive()) return
-                val connection = srtlaClient.addConnection("moblink-$name", settings.relayWeight.toFloat())
+                // Тип канала — свой номер, а не имя чужого телефона: оно уходит в
+                // BrixStat и CSV.
+                val slot = relaySlotByRelay.getOrPut(relayId) { nextRelaySlot.incrementAndGet() }
+                val connection = srtlaClient.addConnection("moblink-$slot", settings.relayWeight.toFloat())
                 connections[relayId]?.let { srtlaClient.removeConnection(it) }
                 connections[relayId] = connection
                 if (srtlaClient.isStarted() && currentHost().isNotEmpty()) {

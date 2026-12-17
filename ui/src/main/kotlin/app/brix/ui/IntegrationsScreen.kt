@@ -38,7 +38,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun IntegrationsScreen(viewModel: SettingsViewModel, modifier: Modifier = Modifier) {
     val settings by viewModel.settings.collectAsState()
-    val twitch = settings.twitch
+    val twitch by viewModel.twitchIntegration.collectAsState()
     val session = viewModel.twitch
     val login by session.login.collectAsState()
     val context = LocalContext.current
@@ -94,6 +94,16 @@ fun IntegrationsScreen(viewModel: SettingsViewModel, modifier: Modifier = Modifi
                                 }
                             }
                             TwitchLoginState.Starting -> Text(stringResource(R.string.twitch_starting))
+                            TwitchLoginState.Expired -> {
+                                Text(
+                                    stringResource(R.string.twitch_session_expired),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                Button(onClick = session::startLogin, modifier = Modifier.fillMaxWidth()) {
+                                    Text(stringResource(R.string.twitch_login))
+                                }
+                            }
                             is TwitchLoginState.Error, TwitchLoginState.Idle -> {
                                 if (state is TwitchLoginState.Error) {
                                     Text(

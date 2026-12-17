@@ -1,5 +1,7 @@
 package app.brix.core
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -255,9 +257,13 @@ data class ChatSettings(
     val enabled: Boolean = false,
     /** Без "#" и без домена — как вводится на twitch.tv/<канал>. */
     val twitchChannel: String = "",
+    /** Читать чат своего канала, когда вход в Twitch выполнен. */
+    val twitchFromAccount: Boolean = true,
     val kickEnabled: Boolean = false,
     /** Slug канала — часть адреса kick.com/<slug>. */
     val kickChannel: String = "",
+    /** То же для Kick. */
+    val kickFromAccount: Boolean = true,
     val vkEnabled: Boolean = false,
     /** Полный адрес канала, как в parameter channel_url их API (например
      *  https://live.vkvideo.ru/<канал>). */
@@ -280,7 +286,22 @@ data class ChatSettings(
     /** Эмодзи 7TV и BTTV в чатах Twitch и Kick. Выключено по умолчанию:
      *  это запросы к сторонним сервисам с именем канала. */
     val thirdPartyEmotes: Boolean = false,
-)
+) {
+    /** Какой канал реально читаем: свой из аккаунта, если вход есть, иначе поле. */
+    fun twitchChannelFor(twitch: TwitchIntegration): String =
+        if (twitchFromAccount && twitch.loggedIn && twitch.login.isNotBlank()) {
+            twitch.login.trim()
+        } else {
+            twitchChannel.trim()
+        }
+
+    fun kickChannelFor(kick: KickIntegration): String =
+        if (kickFromAccount && kick.loggedIn && kick.login.isNotBlank()) {
+            kick.login.trim()
+        } else {
+            kickChannel.trim()
+        }
+}
 
 /**
  * ЗАМЕНЯЕТ прежний комментарий, который к 03.09 устарел дважды.
@@ -395,6 +416,11 @@ data class TwitchIntegration(
     val loggedIn: Boolean get() = refreshToken.isNotBlank() && userId.isNotBlank()
 
     fun wantedScopes(): List<String> = buildList {
+        // Алерты и название с категорией появятся позже; права берём сразу,
+        // иначе человеку придётся входить заново при их включении.
+        add(SCOPE_BROADCAST)
+        add(SCOPE_REDEMPTIONS)
+        add(SCOPE_BITS)
         if (wantFollows) add(SCOPE_FOLLOWERS)
         if (wantSubs) add(SCOPE_SUBSCRIPTIONS)
         if (wantStreamKey) add(SCOPE_STREAM_KEY)
@@ -405,10 +431,17 @@ data class TwitchIntegration(
     fun loggedOut(): TwitchIntegration =
         TwitchIntegration(wantFollows = wantFollows, wantSubs = wantSubs, wantStreamKey = wantStreamKey)
 
+    /** Секретные поля живут в vault; UI собирает их обратно для проверки входа. */
+    fun withTokens(access: String, refresh: String, expiresAtMs: Long): TwitchIntegration =
+        copy(accessToken = access, refreshToken = refresh, expiresAtMs = expiresAtMs)
+
     companion object {
         const val SCOPE_FOLLOWERS = "moderator:read:followers"
         const val SCOPE_SUBSCRIPTIONS = "channel:read:subscriptions"
         const val SCOPE_STREAM_KEY = "channel:read:stream_key"
+        const val SCOPE_BROADCAST = "channel:manage:broadcast"
+        const val SCOPE_REDEMPTIONS = "channel:read:redemptions"
+        const val SCOPE_BITS = "bits:read"
     }
 }
 
@@ -494,11 +527,13 @@ data class StreamProfile(
     val srtConnectionPriorities: List<ConnectionPriority> = defaultConnectionPriorities(),
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ServerProfile(
     val id: String,
     val name: String,
-    val type: ServerType,
+    @EncodeDefault(EncodeDefault.Mode.ALWAYS)
+    val type: ServerType = ServerType.SRTLA,
     @Deprecated("Kept only for schema migration (url -> baseUrl).")
     val url: String? = null,
     val baseUrl: String = "",

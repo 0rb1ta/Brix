@@ -13,6 +13,9 @@ import kotlinx.coroutines.sync.withLock
 
 sealed class TwitchLoginState {
     data object Idle : TwitchLoginState()
+
+    /** Обновить токен не вышло — вход устарел или отозван. */
+    data object Expired : TwitchLoginState()
     data object Starting : TwitchLoginState()
     data class WaitingForUser(val userCode: String, val verificationUri: String) : TwitchLoginState()
     data class Error(val message: String) : TwitchLoginState()
@@ -66,7 +69,7 @@ class TwitchSession(
                     }
                 }
             }
-            _login.value = TwitchLoginState.Error("expired")
+            if (isActive) _login.value = TwitchLoginState.Expired
         }
     }
 
@@ -104,10 +107,14 @@ class TwitchSession(
     suspend fun <T> withToken(call: suspend (token: String, userId: String) -> ApiResult<T>): ApiResult<T> {
         val state = read()
         if (!state.loggedIn || !api.configured) return ApiResult.Unauthorized
-        val token = if (state.expiresAtMs - now() < 60_000) refresh(state.refreshToken) else state.accessToken
+        val needsRefresh = state.expiresAtMs - now() < 60_000
+        val token = if (needsRefresh) refresh(state.refreshToken) else state.accessToken
         token ?: return ApiResult.Unauthorized
         val first = call(token, state.userId)
         if (first !is ApiResult.Unauthorized) return first
+        // Если токен уже обновляли до запроса, повторный refresh вернёт тот же
+        // только что отклонённый access — второй запрос бессмысленен.
+        if (needsRefresh) return first
         val renewed = refresh(state.refreshToken) ?: return ApiResult.Unauthorized
         return call(renewed, read().userId)
     }
@@ -129,6 +136,10 @@ class TwitchSession(
             }
             ApiResult.Unauthorized -> {
                 write(current.loggedOut())
+                val login = _login.value
+                if (login != TwitchLoginState.Starting && login !is TwitchLoginState.WaitingForUser) {
+                    _login.value = TwitchLoginState.Expired
+                }
                 null
             }
             ApiResult.Failed -> null

@@ -55,7 +55,9 @@ class OverlayController(
     private val scope = CoroutineScope(
         SupervisorJob() + Dispatchers.Default +
             kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
-                android.util.Log.e("Overlay", "сбой показа алерта: ${e.javaClass.simpleName}: ${e.message}")
+                // Без e.message: оно приходит из произвольного места и иногда несёт
+                // адрес с токеном, а лог уезжает в диагностике (аудит 09.11, О1).
+                android.util.Log.e("Overlay", "сбой показа алерта: ${e.javaClass.simpleName}")
             },
     )
 

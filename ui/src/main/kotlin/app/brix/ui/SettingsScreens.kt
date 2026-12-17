@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -222,6 +223,7 @@ fun CategoryHome(
     category: SettingsCategory,
     viewModel: SettingsViewModel,
     onRoute: (SettingsRoute) -> Unit,
+    onCategory: (SettingsCategory) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     // Значение прямо в строке: до 17.09 его показывали лишь пять строк из
@@ -287,7 +289,11 @@ fun CategoryHome(
         SettingsCategory.APPEARANCE -> AppearanceSettingsScreen(viewModel = viewModel, onRoute = onRoute, modifier = modifier)
         SettingsCategory.ADVANCED -> AdvancedSettingsScreen(viewModel = viewModel, modifier = modifier)
         SettingsCategory.MOBLINK -> MoblinkSettingsScreen(viewModel = viewModel, modifier = modifier)
-        SettingsCategory.CHAT -> ChatSettingsScreen(viewModel = viewModel, modifier = modifier)
+        SettingsCategory.CHAT -> ChatSettingsScreen(
+            viewModel = viewModel,
+            onOpenIntegrations = { onCategory(SettingsCategory.INTEGRATIONS) },
+            modifier = modifier,
+        )
         SettingsCategory.INTEGRATIONS -> IntegrationsScreen(viewModel = viewModel, modifier = modifier)
         SettingsCategory.CONFIG -> ConfigTransferScreen(viewModel = viewModel, modifier = modifier)
         SettingsCategory.ABOUT -> Scaffold(
@@ -928,6 +934,7 @@ fun StreamProfilesScreen(
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settings.collectAsState()
+    val twitch by viewModel.twitchIntegration.collectAsState()
     var pendingDelete by remember { mutableStateOf<String?>(null) }
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -982,8 +989,8 @@ fun StreamProfilesScreen(
             ) {
                 Text(stringResource(R.string.btn_add))
             }
-            if (settings.twitch.loggedIn &&
-                app.brix.core.TwitchIntegration.SCOPE_STREAM_KEY in settings.twitch.grantedScopes
+            if (twitch.loggedIn &&
+                app.brix.core.TwitchIntegration.SCOPE_STREAM_KEY in twitch.grantedScopes
             ) {
                 val scope = androidx.compose.runtime.rememberCoroutineScope()
                 var twitchResult by remember { mutableStateOf<Boolean?>(null) }
@@ -1055,7 +1062,11 @@ fun ServerProfilesScreen(
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settings.collectAsState()
-    var pendingDelete by remember { mutableStateOf<Pair<ServerProfile, Boolean>?>(null) }
+    val streamActive by viewModel.streamActive.collectAsState()
+    var pendingDelete by remember { mutableStateOf<ServerProfile?>(null) }
+    // Смена сервера на идущем эфире — вопрос, а не молчаливая подмена адреса
+    // (аудит 09.11, И1).
+    var pendingSwitch by remember { mutableStateOf<ServerProfile?>(null) }
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = { SettingsTopBar(crumb(R.string.settings_stream, R.string.settings_server_profiles), onBack) },
@@ -1074,11 +1085,16 @@ fun ServerProfilesScreen(
                             else stringResource(R.string.settings_disabled)
                         }",
                         selected = server.enabled,
-                        onSelect = { viewModel.setActiveServer(server.id) },
+                        onSelect = {
+                            if (!server.enabled && streamActive) {
+                                pendingSwitch = server
+                            } else {
+                                viewModel.setActiveServer(server.id)
+                            }
+                        },
                         onClick = { onEdit(server.id) },
                         onDelete = {
-                            val enabledCount = settings.serverProfiles.count { it.enabled }
-                            pendingDelete = server to (server.enabled && enabledCount == 1)
+                            pendingDelete = server
                         },
                     )
                     if (index != settings.serverProfiles.lastIndex) {
@@ -1098,8 +1114,33 @@ fun ServerProfilesScreen(
             }
         }
     }
+    if (pendingSwitch != null) {
+        val target = pendingSwitch!!
+        BrixDialog(
+            title = stringResource(R.string.dialog_switch_server_title),
+            onDismiss = { pendingSwitch = null },
+            dismissLabel = stringResource(R.string.btn_cancel),
+            confirmLabel = stringResource(R.string.dialog_switch_server_confirm),
+            onConfirm = {
+                pendingSwitch = null
+                // Продолжать эфир на старом адресе нельзя: список и HUD уже
+                // показывают новый сервер, а поток идёт на прежний. Гасим эфир и
+                // переключаем — «Старт» нажимает человек. Действие живёт в
+                // ViewModel, чтобы не отмениться при уходе с экрана.
+                viewModel.switchActiveServer(target.id)
+            },
+        ) {
+            Text(
+                text = stringResource(R.string.dialog_switch_server_message),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
     if (pendingDelete != null) {
-        val (server, isLastEnabled) = pendingDelete!!
+        val server = pendingDelete!!
+        val streamWillStop = server.enabled && streamActive
+        val lastServer = settings.serverProfiles.size == 1 && server.enabled
         BrixDialog(
             title = stringResource(R.string.dialog_delete_server_title),
             onDismiss = { pendingDelete = null },
@@ -1111,7 +1152,17 @@ fun ServerProfilesScreen(
                 pendingDelete = null
             },
         ) {
-            if (isLastEnabled) {
+            if (streamWillStop) {
+                Text(
+                    text = stringResource(R.string.dialog_delete_server_stream),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (streamWillStop && lastServer) {
+                Spacer(Modifier.height(8.dp))
+            }
+            if (lastServer) {
                 Text(
                     text = stringResource(R.string.dialog_delete_server_last_enabled),
                     style = MaterialTheme.typography.bodyMedium,
@@ -1381,10 +1432,13 @@ fun MoblinkSettingsScreen(
 @Composable
 fun ChatSettingsScreen(
     viewModel: SettingsViewModel,
+    onOpenIntegrations: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val settings by viewModel.settings.collectAsState()
     val chat = settings.chat
+    val twitch by viewModel.twitchIntegration.collectAsState()
+    val kick = settings.kick
     var channelText by rememberSaveable(chat.twitchChannel) { mutableStateOf(chat.twitchChannel) }
     var kickChannelText by rememberSaveable(chat.kickChannel) { mutableStateOf(chat.kickChannel) }
     var vkChannelText by rememberSaveable(chat.vkChannelUrl) { mutableStateOf(chat.vkChannelUrl) }
@@ -1421,24 +1475,63 @@ fun ChatSettingsScreen(
             item {
                 BrixCard {
                     Column(Modifier.padding(16.dp)) {
-                        OutlinedTextField(
-                            value = channelText,
-                            onValueChange = { text ->
-                                channelText = text
-                                viewModel.updateChat(chat.copy(twitchChannel = text), commit = false)
-                            },
-                            label = { Text(stringResource(R.string.chat_twitch_channel)) },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .onFocusChanged { if (!it.isFocused) viewModel.flush() },
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = stringResource(R.string.chat_twitch_channel_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (twitch.loggedIn) {
+                            Text(
+                                stringResource(R.string.chat_signed_in_as, twitch.login),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        if (chat.twitchFromAccount && twitch.loggedIn && twitch.login.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                stringResource(R.string.chat_channel_from_account, twitch.login),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(
+                                onClick = {
+                                    viewModel.updateChat(chat.copy(twitchFromAccount = false))
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.chat_other_channel)) }
+                        } else {
+                            OutlinedTextField(
+                                value = channelText,
+                                onValueChange = { text ->
+                                    channelText = text
+                                    viewModel.updateChat(chat.copy(twitchChannel = text), commit = false)
+                                },
+                                label = { Text(stringResource(R.string.chat_twitch_channel)) },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { if (!it.isFocused) viewModel.flush() },
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(R.string.chat_twitch_channel_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (twitch.loggedIn) {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.updateChat(chat.copy(twitchFromAccount = true))
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text(stringResource(R.string.chat_use_account_channel)) }
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.chat_can_type_manually),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Button(onClick = onOpenIntegrations, modifier = Modifier.fillMaxWidth()) {
+                                    Text(stringResource(R.string.twitch_login))
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1457,24 +1550,58 @@ fun ChatSettingsScreen(
             item {
                 BrixCard {
                     Column(Modifier.padding(16.dp)) {
-                        OutlinedTextField(
-                            value = kickChannelText,
-                            onValueChange = { text ->
-                                kickChannelText = text
-                                viewModel.updateChat(chat.copy(kickChannel = text), commit = false)
-                            },
-                            label = { Text(stringResource(R.string.chat_kick_channel)) },
-                            singleLine = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .onFocusChanged { if (!it.isFocused) viewModel.flush() },
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = stringResource(R.string.chat_kick_channel_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (kick.loggedIn) {
+                            Text(
+                                stringResource(R.string.chat_signed_in_as, kick.login),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        if (chat.kickFromAccount && kick.loggedIn && kick.login.isNotBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                stringResource(R.string.chat_channel_from_account, kick.login),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            TextButton(
+                                onClick = {
+                                    viewModel.updateChat(chat.copy(kickFromAccount = false))
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.chat_other_channel)) }
+                        } else {
+                            OutlinedTextField(
+                                value = kickChannelText,
+                                onValueChange = { text ->
+                                    kickChannelText = text
+                                    viewModel.updateChat(chat.copy(kickChannel = text), commit = false)
+                                },
+                                label = { Text(stringResource(R.string.chat_kick_channel)) },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { if (!it.isFocused) viewModel.flush() },
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = stringResource(R.string.chat_kick_channel_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (kick.loggedIn) {
+                                TextButton(
+                                    onClick = {
+                                        viewModel.updateChat(chat.copy(kickFromAccount = true))
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text(stringResource(R.string.chat_use_account_channel)) }
+                            } else {
+                                Spacer(Modifier.height(4.dp))
+                                Button(onClick = onOpenIntegrations, modifier = Modifier.fillMaxWidth()) {
+                                    Text(stringResource(R.string.kick_login))
+                                }
+                            }
+                        }
                     }
                 }
             }

@@ -51,3 +51,42 @@ fun mergeImportedServers(current: List<ServerProfile>, imported: List<ServerProf
     }
     return current + imported.map { it.copy(enabled = it.id == activeId) }
 }
+
+/**
+ * Сохранение сервера из редактора: порядок профилей не меняется, включённый
+ * профиль выключает остальные — активным может быть только один.
+ */
+fun upsertServerProfile(
+    current: List<ServerProfile>,
+    profile: ServerProfile,
+): List<ServerProfile> {
+    val updated = if (current.any { it.id == profile.id }) {
+        current.map { if (it.id == profile.id) profile else it }
+    } else {
+        current + profile
+    }
+    return if (!profile.enabled) {
+        updated
+    } else {
+        updated.map { if (it.id == profile.id) it else it.copy(enabled = false) }
+    }
+}
+
+/**
+ * Удаление сервера: если удалили активный, активным становится первый
+ * оставшийся, чтобы приложение не осталось без сервера для «Старта».
+ */
+fun removeServerProfile(current: List<ServerProfile>, id: String): List<ServerProfile> {
+    val remaining = current.filterNot { it.id == id }
+    if (remaining.isEmpty() || remaining.any { it.enabled }) return remaining
+    return remaining.mapIndexed { index, server ->
+        if (index == 0) server.copy(enabled = true) else server
+    }
+}
+
+/**
+ * Новый сервер из редактора становится активным только если активного ещё
+ * нет: иначе он молча включился бы поверх идущего эфира и увёл HUD на другой
+ * адрес. Переключение — радиокнопкой в списке, там есть подтверждение.
+ */
+fun newServerEnabled(current: List<ServerProfile>): Boolean = current.none { it.enabled }

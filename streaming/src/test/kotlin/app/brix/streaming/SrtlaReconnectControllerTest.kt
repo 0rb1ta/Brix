@@ -48,6 +48,8 @@ class SrtlaReconnectControllerTest {
         var exhausted = false
         var fatal: String? = null
         var lastAttempt = -1
+        var fullRestart = false
+        var fullRestarts = 0
 
         override fun moveTo(phase: SessionPhase, gen: Long) = session.transition(phase, gen)
         override fun reconnectTransport() { transportReconnects++ }
@@ -55,6 +57,8 @@ class SrtlaReconnectControllerTest {
             val gen = session.start() ?: return false
             return session.transition(SessionPhase.Connecting, gen)
         }
+        override fun needsFullRestart() = fullRestart
+        override fun restartFullStream() { fullRestarts++ }
         override fun onAttempt(attempt: Int) { lastAttempt = attempt }
         override fun onExhausted(gen: Long) {
             exhausted = true
@@ -198,6 +202,25 @@ class SrtlaReconnectControllerTest {
         assertEquals(SessionPhase.Connecting, r.session.phase)
         assertEquals(before + 1, r.host.transportReconnects)
         assertEquals("счётчик попыток сброшен", 0, r.host.lastAttempt)
+    }
+
+    @Test
+    fun `manual reconnect from Failed with stopped pipeline does full start`() {
+        val r = Rig()
+        r.goLive()
+        r.controller.onDisconnect()
+        repeat(5) {
+            r.scheduler.fire()
+            r.controller.onFailure("timeout")
+        }
+        assertEquals(SessionPhase.Failed, r.session.phase)
+        r.host.fullRestart = true
+        val before = r.host.transportReconnects
+
+        r.controller.manualReconnect()
+
+        assertEquals("нужен полный старт, а не пустой транспорт", 1, r.host.fullRestarts)
+        assertEquals("транспортный reconnect не запускается", before, r.host.transportReconnects)
     }
 
     @Test
