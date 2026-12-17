@@ -1,0 +1,4 @@
+Twitch: sign in with a code, tokens in Android Keystore; permissions for viewers, followers, subscriptions and stream key; create Twitch server and chat from account. Kick chat from account.
+Fixed: Reconnect after exhausted attempts starts the full pipeline; profile changes apply on next Start; ABR min>target no longer crashes; overlays and browser widget survive reconnect/background; Twitch expired sign-in and Keystore IV; settings recovery dialogs.
+Mic indicator redraws only when its visible segment changes.
+Still beta: WHIP unreliable; MP4 recording lacks free-space warning; Kick/VK/Moblink secrets still in settings.
